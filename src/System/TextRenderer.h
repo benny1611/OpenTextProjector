@@ -71,8 +71,8 @@ public:
     std::string getFontPath() const { return fontPath; }
     std::string getText() const { return text; }
     Color getColor() const { return Color(colorR, colorG, colorB, colorA); }
-    std::tuple<float, float> getBoxPosition() { return std::make_tuple(boxX, boxY); }
-    std::tuple<float, float> getBoxSize() { return std::make_tuple(boxWidth, boxHeight); }
+    std::tuple<float, float> getBoxPosition() const { return std::make_tuple(boxX, boxY); }
+    std::tuple<float, float> getBoxSize() const { return std::make_tuple(boxWidth, boxHeight); }
 
 private:
     int id;

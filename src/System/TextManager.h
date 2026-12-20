@@ -45,4 +45,8 @@ private:
     Poco::Logger& _logger;
 
     FT_Face getFaceHandle(const std::string& fontPath);
+
+    // Cached draw order, rebuilt lazily only when boxes are added/removed or a z-index changes
+    std::vector<TextRenderer*> renderOrder;
+    bool renderOrderDirty = true;
 };

@@ -38,17 +38,20 @@ int TextManager::createTextBox(float x, float y, float width, float height) {
     auto renderer = std::make_unique<TextRenderer>(id);
     renderer->setBoxDimensions(x, y, width, height);
     textRenderers[id] = std::move(renderer);
-    _logger.debug("Created text box at x: %.2f, y: %.2f, width: %.2f, height: %.2f, id: %d", 
-        static_cast<double>(x), 
-        static_cast<double>(y), 
-        static_cast<double>(width), 
+    renderOrderDirty = true;
+    _logger.debug("Created text box at x: %.2f, y: %.2f, width: %.2f, height: %.2f, id: %d",
+        static_cast<double>(x),
+        static_cast<double>(y),
+        static_cast<double>(width),
         static_cast<double>(height), id);
     return id;
 }
 
 void TextManager::removeTextBox(int id) {
     std::lock_guard<std::mutex> lock(managerMutex);
-    textRenderers.erase(id);
+    if (textRenderers.erase(id) > 0) {
+        renderOrderDirty = true; // renderOrder now holds a dangling pointer; it is rebuilt before next use
+    }
 }
 
 // Thread-safe command routing endpoints
@@ -153,10 +156,11 @@ void TextManager::setAlignment(int id, TextAlignment alignment) {
 
 void TextManager::setZIndex(int id, int zIndex) {
     std::lock_guard<std::mutex> lock(managerMutex);
-    if (textRenderers.find(id) != textRenderers.end()) {
-        int currentZIndex = textRenderers[id]->getZIndex();
-        if (currentZIndex != zIndex) {
-            textRenderers[id]->setZIndex(zIndex);
+    auto it = textRenderers.find(id);
+    if (it != textRenderers.end()) {
+        if (it->second->getZIndex() != zIndex) {
+            it->second->setZIndex(zIndex);
+            renderOrderDirty = true;
             _logger.debug("@%d: Set Z index to: %d", id, zIndex);
         }
     }
@@ -181,31 +185,36 @@ bool TextManager::hasId(int id) {
 void TextManager::renderAll() {
     std::lock_guard<std::mutex> lock(managerMutex);
 
-    // Establish dynamic layout matrix projections tailored around viewport details
+    // Re-sort only when something changed. Ties are broken by id (creation order),
+    // because unordered_map iteration order is arbitrary and would make equal z-indices flicker.
+    if (renderOrderDirty) {
+        renderOrder.clear();
+        renderOrder.reserve(textRenderers.size());
+        for (auto& pair : textRenderers) {
+            renderOrder.push_back(pair.second.get());
+        }
+        std::sort(renderOrder.begin(), renderOrder.end(), [](const TextRenderer* a, const TextRenderer* b) {
+            if (a->getZIndex() != b->getZIndex()) return a->getZIndex() < b->getZIndex();
+            return a->getId() < b->getId();
+        });
+        renderOrderDirty = false;
+    }
+
+    // Establish layout matrix projections tailored around viewport details
     GLint viewport[4];
     glGetIntegerv(GL_VIEWPORT, viewport);
 
     glMatrixMode(GL_PROJECTION);
     glPushMatrix();
     glLoadIdentity();
-    glOrtho(0.0, viewport[2], viewport[3], 0.0, -1.0, 1.0); // Coordinates top-left origin maps
+    glOrtho(0.0, viewport[2], viewport[3], 0.0, -1.0, 1.0); // Top-left origin
 
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
     glLoadIdentity();
 
-    // Construct a sorted execution render order track via local container indexing
-    std::vector<TextRenderer*> sortedRenderers;
-    for (auto& pair : textRenderers) {
-        sortedRenderers.push_back(pair.second.get());
-    }
-
-    std::sort(sortedRenderers.begin(), sortedRenderers.end(), [](const TextRenderer* a, const TextRenderer* b) {
-        return a->getZIndex() < b->getZIndex();
-        });
-
-    // Rebuild fonts metrics & fire the execution drawing pass
-    for (auto* renderer : sortedRenderers) {
+    // Lowest z-index first, so higher values end up on top
+    for (TextRenderer* renderer : renderOrder) {
         FT_Face face = getFaceHandle(renderer->getFontPath());
         if (face) {
             renderer->rebuildLayoutIfNeeded(face);
@@ -213,7 +222,6 @@ void TextManager::renderAll() {
         }
     }
 
-    // Reset fixed-function matrix environments back safely
     glMatrixMode(GL_PROJECTION);
     glPopMatrix();
     glMatrixMode(GL_MODELVIEW);

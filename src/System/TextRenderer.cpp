@@ -30,6 +30,23 @@ void TextRenderer::rebuildLayoutIfNeeded(FT_Face face) {
         FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(actualFontSize));
         lines.clear();
 
+        // Width of a space at this size, used to trim trailing spaces from finished lines
+        float spaceWidth = 0.0f;
+        if (!FT_Load_Char(face, ' ', FT_LOAD_DEFAULT)) {
+            spaceWidth = static_cast<float>(face->glyph->advance.x >> 6);
+        }
+
+        // Finishes a line: strips trailing spaces (so center/right alignment is exact),
+        // stores it, and resets the line for reuse.
+        auto pushLine = [&](TextLine& l) {
+            while (!l.codepoints.empty() && l.codepoints.back() == ' ') {
+                l.codepoints.pop_back();
+                l.width -= spaceWidth;
+            }
+            lines.push_back(l);
+            l = TextLine();
+        };
+
         struct Token {
             std::vector<unsigned long> codepoints;
             float width = 0.0f;
@@ -47,19 +64,19 @@ void TextRenderer::rebuildLayoutIfNeeded(FT_Face face) {
         while (it != end) {
             unsigned long cp = *it;
             if (cp == '\n') {
-                if (!curToken.codepoints.empty()) { 
-                    tokens.push_back(curToken); curToken = Token(); 
+                if (!curToken.codepoints.empty()) {
+                    tokens.push_back(curToken); curToken = Token();
                 }
-                Token nl; 
+                Token nl;
                 nl.isNewline = true;
                 tokens.push_back(nl);
             }
             else if (cp == ' ') {
-                if (!curToken.codepoints.empty()) { 
-                    tokens.push_back(curToken); curToken = Token(); 
+                if (!curToken.codepoints.empty()) {
+                    tokens.push_back(curToken); curToken = Token();
                 }
-                Token sp; 
-                sp.isSpace = true; 
+                Token sp;
+                sp.isSpace = true;
                 sp.codepoints.push_back(cp);
                 if (!FT_Load_Char(face, cp, FT_LOAD_DEFAULT)) {
                     sp.width = static_cast<float>(face->glyph->advance.x >> 6);
@@ -88,13 +105,11 @@ void TextRenderer::rebuildLayoutIfNeeded(FT_Face face) {
             }
 
             if (token.isNewline) {
-                lines.push_back(currentLine);
-                currentLine = TextLine();
+                pushLine(currentLine);
             }
             else {
                 if (wordWrap && (currentLine.width + token.width > boxWidth) && !currentLine.codepoints.empty()) {
-                    lines.push_back(currentLine);
-                    currentLine = TextLine();
+                    pushLine(currentLine);
                     if (!token.isSpace) {
                         currentLine.codepoints.insert(currentLine.codepoints.end(), token.codepoints.begin(), token.codepoints.end());
                         currentLine.width += token.width;
@@ -108,7 +123,7 @@ void TextRenderer::rebuildLayoutIfNeeded(FT_Face face) {
             }
         }
         if (!currentLine.codepoints.empty() || lines.empty()) {
-            lines.push_back(currentLine);
+            pushLine(currentLine);
         }
 
         // Validate vertical and horizontal clearance space
@@ -217,11 +232,11 @@ void TextRenderer::setText(const std::string& newText) { if (text != newText) { 
 void TextRenderer::setBoxDimensions(float x, float y, float width, float height) { boxX = x; boxY = y; boxWidth = width; boxHeight = height; isDirty = true; }
 void TextRenderer::setBoxPosition(float x, float y) { boxX = x; boxY = y; isDirty = true; }
 void TextRenderer::setBoxSize(float width, float height) { boxWidth = width; boxHeight = height; isDirty = true; }
-void TextRenderer::setColor(float r, float g, float b, float a) { colorR = r; colorG = g; colorB = b; colorA = a; isDirty = true; }
+void TextRenderer::setColor(float r, float g, float b, float a) { colorR = r; colorG = g; colorB = b; colorA = a; }
 void TextRenderer::setFontSize(float desiredSize, float decreaseStep) { desiredFontSize = desiredSize; fontDecreaseStep = decreaseStep; isDirty = true; }
 void TextRenderer::setLineSpacing(float spacing) { lineSpacing = spacing; isDirty = true; }
 void TextRenderer::setWordWrap(bool wrap) { wordWrap = wrap; isDirty = true; }
 void TextRenderer::setFontPath(const std::string& path) { if (fontPath != path) { fontPath = path; isDirty = true; } }
-void TextRenderer::setAlignment(TextAlignment align) { alignment = align; isDirty = true; }
-void TextRenderer::setZIndex(int z) { zIndex = z; isDirty = true; }
-void TextRenderer::setDebugLines(bool drawDebug) { drawDebugLines = drawDebug; isDirty = true; }
+void TextRenderer::setAlignment(TextAlignment align) { alignment = align; }
+void TextRenderer::setZIndex(int z) { zIndex = z; }
+void TextRenderer::setDebugLines(bool drawDebug) { drawDebugLines = drawDebug; }
