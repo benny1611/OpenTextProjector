@@ -10,6 +10,8 @@
 #include "UI/AppWindow.h"
 #include "System/MonitorManager.h"
 #include "System/TextManager.h"
+#include "System/RenderingManager.h"
+#include "System/VideoManager.h"
 
 #include <Poco/Data/Session.h>
 #include <Poco/Data/SessionPool.h>
@@ -172,6 +174,9 @@ int main() {
     runMigrations(dbPool, logger);
 
     // Get the url to show
+    bool useHttps = config->getBool("server.use_https", false);
+    int serverPort = config->getInt(useHttps ? "server.https_port" : "server.port", useHttps ? 8443 : 8080);
+
     std::string url = "";
     if (config->hasProperty("app.hostname")) {
         url = config->getString("app.hostname", "");
@@ -182,13 +187,14 @@ int main() {
         for (const auto& entry : interfaces) {
             const Poco::Net::NetworkInterface& netInterface = entry.second;
             if (netInterface.supportsIPv4() && !netInterface.isLoopback() && netInterface.isRunning()) {
-                url = netInterface.address().toString();
+                // An auto-detected address needs the port, otherwise the link and QR code point to port 80/443.
+                // (A configured app.hostname is used exactly as written, so it can include a port or a proxy name.)
+                url = netInterface.address().toString() + ":" + std::to_string(serverPort);
                 break;
             }
         }
     }
 
-    bool useHttps = config->getBool("server.use_https", false);
     if (useHttps && url.rfind("https://", 0) != 0) {
         url = "https://" + url;
     }
@@ -248,8 +254,14 @@ int main() {
     }
 
     // Create the text manager
-    auto textManager = std::make_shared<TextManager>();
+    auto renderingManager = std::make_shared<RenderingManager>();
+    auto textManager  = std::make_shared<TextManager>(renderingManager->getContext());
+    auto videoManager = std::make_shared<VideoManager>(renderingManager->getContext());
+    renderingManager->registerManager(textManager);
+    renderingManager->registerManager(videoManager);
+    container->registerService<RenderingManager>(renderingManager);
     container->registerService<TextManager>(textManager);
+    container->registerService<VideoManager>(videoManager);
     
     int id = textManager->createTextBox(200, 200, 200, 200);
     textManager->setText(id, "test!!");
@@ -267,7 +279,7 @@ int main() {
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
 
-        textManager->renderAll();
+        renderingManager->renderAll();
 
         glfwSwapBuffers(window);
 

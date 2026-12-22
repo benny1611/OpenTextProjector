@@ -3,11 +3,15 @@
 #include <Poco/Base64Decoder.h>
 #include <Poco/StreamCopier.h>
 #include <Poco/Exception.h>
+#include <Poco/Dynamic/Var.h>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <iostream>
 #include <sstream>
 
 CommandProcessor::CommandProcessor(std::shared_ptr<ThreadSafeQueue<Command>> commandQueue, std::shared_ptr<DIContainer> diContainer)
-    : _commandQueue(commandQueue), _isRunning(false), _diContainer(diContainer), _logger(Poco::Logger::get("CommandProcessor")) {
+    : _commandQueue(commandQueue), _diContainer(diContainer), _isRunning(false), _logger(Poco::Logger::get("CommandProcessor")) {
 }
 
 CommandProcessor::~CommandProcessor() {
@@ -26,7 +30,10 @@ void CommandProcessor::stop() {
     _isRunning = false;
 
     // Push an empty dummy command to wake up the condition variable so it can exit
-    _commandQueue->push(Command{ "SYSTEM", new Poco::JSON::Object() });
+    Command wakeUp;
+    wakeUp.senderId = "SYSTEM";
+    wakeUp.payload = new Poco::JSON::Object();
+    _commandQueue->push(wakeUp);
 
     if (_workerThread.joinable()) {
         _workerThread.join();
@@ -50,46 +57,142 @@ void CommandProcessor::processLoop() {
 void CommandProcessor::applyCommand(const Command& cmd) {
     auto data = cmd.payload;
     if (!data) return;
-    if (!allManagersPresent()) return;
+
+    _errors.clear();
+    _reply = new Poco::JSON::Object();
+    copyRequestId(data);
+
+    if (!allManagersPresent()) {
+        finishCommand(cmd);
+        return;
+    }
+
+    bool handled = false;
 
     if (data->has("text")) {
         _logger.debug("Handling text");
+        handled = true;
         handleText(data);
+    }
+
+    if (data->has("video")) {
+        _logger.debug("Handling video");
+        handled = true;
+        handleVideo(data);
+    }
+
+    if (!handled) {
+        reportError("Unknown command: expected a \"text\" and/or a \"video\" object");
+    }
+
+    finishCommand(cmd);
+}
+
+// Logs the error and remembers it so it can be sent back to the client in the reply
+void CommandProcessor::reportError(const std::string& message) {
+    _logger.error(message);
+    _errors.push_back(message);
+}
+
+// A client can send an optional "request_id" (string or number). It is echoed back in the reply,
+// so the client can match replies to the commands it sent.
+void CommandProcessor::copyRequestId(Poco::JSON::Object::Ptr data) {
+    if (!data->has("request_id")) return;
+    Poco::Dynamic::Var value = data->get("request_id");
+    if (value.isString() || value.isNumeric()) {
+        _reply->set("request_id", value);
+    }
+}
+
+// Every command gets exactly one reply: {"request_id"?, "ok", "text"?, "video"?, "errors"?}
+void CommandProcessor::finishCommand(const Command& cmd) {
+    _reply->set("ok", _errors.empty());
+    if (!_errors.empty()) {
+        Poco::JSON::Array::Ptr errors = new Poco::JSON::Array;
+        for (const auto& message : _errors) {
+            errors->add(message);
+        }
+        _reply->set("errors", errors);
+    }
+
+    if (!cmd.reply) return;
+    try {
+        std::ostringstream out;
+        _reply->stringify(out);
+        cmd.reply(out.str());
+    } catch (const std::exception& e) {
+        _logger.warning(std::string("Could not send the reply: ") + e.what());
+    }
+}
+
+template<typename T> bool CommandProcessor::ensureManager(std::shared_ptr<T>& slot, const char* name) {
+    if (slot != nullptr) return true;
+    try {
+        slot = _diContainer->resolve<T>();
+        return slot != nullptr;
+    }
+    catch (const std::exception&) {
+        reportError(std::string("Could not find the ") + name);
+        return false;
     }
 }
 
 bool CommandProcessor::allManagersPresent() {
     bool result = true;
-
-    if (_textManager == nullptr) {
-        try {
-            _textManager = _diContainer->resolve<TextManager>();
-        }
-        catch (std::runtime_error e) {
-            _logger.error("Could not find the text manager");
-            result = false;
-        }
-    }
-
+    result = ensureManager(_textManager, "text manager") && result;
+    result = ensureManager(_videoManager, "video manager") && result;
     return result;
 }
+
+bool CommandProcessor::isRemoveRequested(Poco::JSON::Object::Ptr object) {
+    std::optional<bool> remove = tryToGet<bool>(object, "remove");
+    return remove.has_value() && remove.value();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------------------------
 
 void CommandProcessor::handleText(Poco::JSON::Object::Ptr data) {
     Poco::JSON::Object::Ptr textObject;
     try {
         textObject = data->getObject("text");
     } catch (const Poco::Exception& e) {
-        _logger.error("Could not parse the text object");
+        reportError("Could not parse the text object");
+        return;
+    }
+    if (!textObject) {
+        reportError("The text value must be a JSON object");
         return;
     }
 
-    std::optional<int> idOptional = resolveId(textObject);
+    // Removal needs an existing id and ends the command
+    if (isRemoveRequested(textObject)) {
+        std::optional<int> removeId = tryToGet<int>(textObject, "id");
+        if (removeId.has_value() && _textManager->hasId(removeId.value())) {
+            _textManager->removeTextBox(removeId.value());
+            Poco::JSON::Object::Ptr info = new Poco::JSON::Object;
+            info->set("id", removeId.value());
+            info->set("removed", true);
+            _reply->set("text", info);
+        } else {
+            reportError("Cannot remove text box: an existing text id is required");
+        }
+        return;
+    }
+
+    std::optional<int> idOptional = resolveTextId(textObject);
     if (!idOptional.has_value()) {
-        _logger.error("Couldn't get or create the ID");
+        reportError("Couldn't get or create the ID");
         return;
     }
     int id = idOptional.value();
     bool created = !textObject->has("id");
+
+    Poco::JSON::Object::Ptr textInfo = new Poco::JSON::Object;
+    textInfo->set("id", id);
+    textInfo->set("created", created);
+    _reply->set("text", textInfo);
 
     if (textObject->has("text")) {
         std::optional<std::string> base64StringOptional = tryToGet<std::string>(textObject, "text");
@@ -104,9 +207,9 @@ void CommandProcessor::handleText(Poco::JSON::Object::Ptr data) {
 
                 _textManager->setText(id, utf8String);
             } catch (const Poco::Exception& e) {
-                _logger.error("POCO Exception: %s", e.displayText());
+                reportError("POCO Exception: " + e.displayText());
             } catch (const std::exception& e) {
-                _logger.error("Standard exception: %s", e.what());
+                reportError(std::string("Standard exception: ") + e.what());
             }
         }
     }
@@ -117,7 +220,7 @@ void CommandProcessor::handleText(Poco::JSON::Object::Ptr data) {
         if (isBoxPositionResolved) {
             _textManager->setBoxPosition(id, x, y);
         } else {
-            _logger.error("Could not resolve the box position");
+            reportError("Could not resolve the box position");
         }
     }
 
@@ -127,16 +230,16 @@ void CommandProcessor::handleText(Poco::JSON::Object::Ptr data) {
         if (isBoxSizeResolved) {
             _textManager->setBoxSize(id, width, height);
         } else {
-            _logger.error("Could not resolve the box size");
+            reportError("Could not resolve the box size");
         }
     }
 
     if (textObject->has("font_size")) {
         std::optional<double> fontSizeOptional = tryToGet<double>(textObject, "font_size");
-        if (fontSizeOptional.has_value()) {
-            double fontSize = fontSizeOptional.value();
-
-            _textManager->setFontSize(id, fontSize);
+        if (fontSizeOptional.has_value() && fontSizeOptional.value() > 0.0) {
+            _textManager->setFontSize(id, static_cast<float>(fontSizeOptional.value()));
+        } else {
+            reportError("font_size must be a number greater than 0");
         }
     }
 
@@ -149,19 +252,21 @@ void CommandProcessor::handleText(Poco::JSON::Object::Ptr data) {
                 double b = colorArray->getElement<double>(2);
                 double a = colorArray->getElement<double>(3);
 
-                _textManager->setFontColor(id, r, g, b, a);
+                _textManager->setFontColor(id, static_cast<float>(r), static_cast<float>(g),
+                                           static_cast<float>(b), static_cast<float>(a));
+            } else {
+                reportError("font_color must be an array of 4 numbers: r, g, b, a");
             }
         }
         catch (const Poco::Exception& e) {
-            _logger.error("Failed to parse color array: %s", e.displayText());
+            reportError("Failed to parse color array: " + e.displayText());
         }
     }
 
     if (textObject->has("debug")) {
         std::optional<bool> debugOptional = tryToGet<bool>(textObject, "debug");
         if (debugOptional.has_value()) {
-            bool debug = debugOptional.value();
-            _textManager->setDebugMode(id, debug);
+            _textManager->setDebugMode(id, debugOptional.value());
         }
     }
 
@@ -171,7 +276,45 @@ void CommandProcessor::handleText(Poco::JSON::Object::Ptr data) {
             std::string fontName = fontNameOptional.value();
             _textManager->setFont(id, fontName);
         } else {
-            _logger.error("Could not find font name. Make sure it is a string and has no file ending");
+            reportError("Could not find font name. Make sure it is a string and has no file ending");
+        }
+    }
+
+    if (textObject->has("alignment")) {
+        std::optional<std::string> alignmentOptional = tryToGet<std::string>(textObject, "alignment");
+        if (alignmentOptional.has_value()) {
+            std::string value = alignmentOptional.value();
+            std::transform(value.begin(), value.end(), value.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (value == "left") {
+                _textManager->setAlignment(id, TextAlignment::Left);
+            } else if (value == "center") {
+                _textManager->setAlignment(id, TextAlignment::Center);
+            } else if (value == "right") {
+                _textManager->setAlignment(id, TextAlignment::Right);
+            } else {
+                reportError("alignment must be one of: left, center, right");
+            }
+        } else {
+            reportError("alignment must be a string: left, center or right");
+        }
+    }
+
+    if (textObject->has("line_spacing")) {
+        std::optional<double> spacingOptional = tryToGet<double>(textObject, "line_spacing");
+        if (spacingOptional.has_value() && spacingOptional.value() > 0.0) {
+            _textManager->setLineSpacing(id, static_cast<float>(spacingOptional.value()));
+        } else {
+            reportError("line_spacing must be a number greater than 0");
+        }
+    }
+
+    if (textObject->has("word_wrap")) {
+        std::optional<bool> wrapOptional = tryToGet<bool>(textObject, "word_wrap");
+        if (wrapOptional.has_value()) {
+            _textManager->setWordWrap(id, wrapOptional.value());
+        } else {
+            reportError("word_wrap must be true or false");
         }
     }
 
@@ -182,11 +325,105 @@ void CommandProcessor::handleText(Poco::JSON::Object::Ptr data) {
             if (zIndex >= 0) {
                 _textManager->setZIndex(id, zIndex);
             } else {
-                _logger.error("zIndex must be positive");
+                reportError("zIndex must be positive");
             }
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Video
+// ---------------------------------------------------------------------------------------------
+
+void CommandProcessor::handleVideo(Poco::JSON::Object::Ptr data) {
+    Poco::JSON::Object::Ptr videoObject;
+    try {
+        videoObject = data->getObject("video");
+    } catch (const Poco::Exception& e) {
+        reportError("Could not parse the video object");
+        return;
+    }
+    if (!videoObject) {
+        reportError("The video value must be a JSON object");
+        return;
+    }
+
+    if (isRemoveRequested(videoObject)) {
+        std::optional<int> removeId = tryToGet<int>(videoObject, "id");
+        if (removeId.has_value() && _videoManager->hasId(removeId.value())) {
+            _videoManager->removeVideo(removeId.value());
+            Poco::JSON::Object::Ptr info = new Poco::JSON::Object;
+            info->set("id", removeId.value());
+            info->set("removed", true);
+            _reply->set("video", info);
+        } else {
+            reportError("Cannot remove video: an existing video id is required");
+        }
+        return;
+    }
+
+    std::optional<int> idOptional = resolveVideoId(videoObject);
+    if (!idOptional.has_value()) {
+        reportError("Couldn't get or create the video ID");
+        return;
+    }
+    int id = idOptional.value();
+    bool created = !videoObject->has("id");
+
+    Poco::JSON::Object::Ptr videoInfo = new Poco::JSON::Object;
+    videoInfo->set("id", id);
+    videoInfo->set("created", created);
+    _reply->set("video", videoInfo);
+
+    if (!created && videoObject->has("box_position")) {
+        float x, y;
+        if (resolveBoxPosition(videoObject, x, y)) {
+            _videoManager->setBoxPosition(id, x, y);
+        } else {
+            reportError("Could not resolve the box position");
+        }
+    }
+
+    if (!created && videoObject->has("box_size")) {
+        float width, height;
+        if (resolveBoxSize(videoObject, width, height)) {
+            _videoManager->setBoxSize(id, width, height);
+        } else {
+            reportError("Could not resolve the box size");
+        }
+    }
+
+    if (videoObject->has("z_index")) {
+        std::optional<int> zIndexOptional = tryToGet<int>(videoObject, "z_index");
+        if (zIndexOptional.has_value() && zIndexOptional.value() >= 0) {
+            _videoManager->setZIndex(id, zIndexOptional.value());
+        } else {
+            reportError("z_index must be an integer >= 0");
+        }
+    }
+
+    if (videoObject->has("loop")) {
+        std::optional<bool> loopOptional = tryToGet<bool>(videoObject, "loop");
+        if (loopOptional.has_value()) {
+            _videoManager->setLoop(id, loopOptional.value());
+        } else {
+            reportError("loop must be true or false");
+        }
+    }
+
+    if (videoObject->has("paused")) {
+        std::optional<bool> pausedOptional = tryToGet<bool>(videoObject, "paused");
+        if (pausedOptional.has_value()) {
+            _videoManager->setPaused(id, pausedOptional.value());
+        } else {
+            reportError("paused must be true or false");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
 
 template<typename T> std::optional<T> CommandProcessor::tryToGet(Poco::JSON::Object::Ptr object, const std::string& key) {
     if (!object || !object->has(key))
@@ -199,21 +436,21 @@ template<typename T> std::optional<T> CommandProcessor::tryToGet(Poco::JSON::Obj
     }
 }
 
-std::optional<int> CommandProcessor::resolveId(Poco::JSON::Object::Ptr textObject) {
+std::optional<int> CommandProcessor::resolveTextId(Poco::JSON::Object::Ptr textObject) {
     int id;
     if (textObject->has("id")) {
         std::optional<int> idOptional = tryToGet<int>(textObject, "id");
         if (idOptional.has_value()) {
             id = idOptional.value();
             if (!_textManager->hasId(id)) {
-                _logger.error("id value does not exist");
+                reportError("id value does not exist");
                 return std::nullopt;
             }
             _logger.debug("Hanlding id: %d", id);
             return std::optional<int>(id);
         }
         else {
-            _logger.error("id value could not be parsed");
+            reportError("id value could not be parsed");
             return std::nullopt;
         }
     }
@@ -223,15 +460,15 @@ std::optional<int> CommandProcessor::resolveId(Poco::JSON::Object::Ptr textObjec
         float x, y;
         bool isBoxPositionResolved = resolveBoxPosition(textObject, x, y);
         if (!isBoxPositionResolved) {
-            _logger.error("No id given and box position not found");
+            reportError("No id given and box position not found");
             return std::nullopt;
         }
-        
+
         // check the given box size
         float width, height;
         bool isBoxSizeResolved = resolveBoxSize(textObject, width, height);
         if (!isBoxSizeResolved) {
-            _logger.error("No id given and box size not found");
+            reportError("No id given and box size not found");
             return std::nullopt;
         }
 
@@ -240,46 +477,96 @@ std::optional<int> CommandProcessor::resolveId(Poco::JSON::Object::Ptr textObjec
     }
 }
 
-bool CommandProcessor::resolveBoxPosition(Poco::JSON::Object::Ptr textObject, float& x, float& y) {
-    if (textObject->has("box_position")) {
+std::optional<int> CommandProcessor::resolveVideoId(Poco::JSON::Object::Ptr videoObject) {
+    if (videoObject->has("id")) {
+        std::optional<int> idOptional = tryToGet<int>(videoObject, "id");
+        if (!idOptional.has_value()) {
+            reportError("video id value could not be parsed");
+            return std::nullopt;
+        }
+        if (!_videoManager->hasId(idOptional.value())) {
+            reportError("video id value does not exist");
+            return std::nullopt;
+        }
+        return idOptional;
+    }
+
+    _logger.debug("Creating new video");
+    std::optional<std::string> fileOptional = tryToGet<std::string>(videoObject, "file");
+    if (!fileOptional.has_value() || fileOptional.value().empty()) {
+        reportError("No id given and no video file name found");
+        return std::nullopt;
+    }
+
+    float x, y;
+    if (!resolveBoxPosition(videoObject, x, y)) {
+        reportError("No id given and box position not found");
+        return std::nullopt;
+    }
+
+    float width, height;
+    if (!resolveBoxSize(videoObject, width, height)) {
+        reportError("No id given and box size not found");
+        return std::nullopt;
+    }
+
+    int id = _videoManager->createVideo(fileOptional.value(), x, y, width, height);
+    if (id < 0) {
+        reportError("Could not create the video: \"" + fileOptional.value() +
+                    "\" must be a plain file name of an existing file in resources/videos/");
+        return std::nullopt;
+    }
+    return std::optional<int>(id);
+}
+
+bool CommandProcessor::resolveBoxPosition(Poco::JSON::Object::Ptr object, float& x, float& y) {
+    if (object->has("box_position")) {
         try {
-            Poco::JSON::Array::Ptr boxPositionArray = textObject->getArray("box_position");
-            if (boxPositionArray->size() != 2) {
-                _logger.error("box position array must have exactly 2 elements: x and y");
+            Poco::JSON::Array::Ptr boxPositionArray = object->getArray("box_position");
+            if (!boxPositionArray || boxPositionArray->size() != 2) {
+                reportError("box position array must have exactly 2 elements: x and y");
                 return false;
             }
             x = boxPositionArray->getElement<float>(0);
             y = boxPositionArray->getElement<float>(1);
+            if (!std::isfinite(x) || !std::isfinite(y)) {
+                reportError("box position values must be finite numbers");
+                return false;
+            }
             return true;
         } catch (const Poco::Exception& e) {
-            _logger.error("Error while pasing the box position array: " + e.message());
+            reportError("Error while pasing the box position array: " + e.message());
             return false;
         }
     } else {
-        _logger.error("Box position not found");
+        reportError("Box position not found");
         return false;
     }
 }
 
-bool CommandProcessor::resolveBoxSize(Poco::JSON::Object::Ptr textObject, float& width, float& height) {
-    if (textObject->has("box_size")) {
+bool CommandProcessor::resolveBoxSize(Poco::JSON::Object::Ptr object, float& width, float& height) {
+    if (object->has("box_size")) {
         try {
-            Poco::JSON::Array::Ptr boxSizeArray = textObject->getArray("box_size");
-            if (boxSizeArray->size() != 2) {
-                _logger.error("box size must have exactly 2 elements: width and height");
+            Poco::JSON::Array::Ptr boxSizeArray = object->getArray("box_size");
+            if (!boxSizeArray || boxSizeArray->size() != 2) {
+                reportError("box size must have exactly 2 elements: width and height");
                 return false;
             }
             width = boxSizeArray->getElement<float>(0);
             height = boxSizeArray->getElement<float>(1);
+            if (!std::isfinite(width) || !std::isfinite(height) || width <= 0.0f || height <= 0.0f) {
+                reportError("box size values must be finite numbers greater than 0");
+                return false;
+            }
             return true;
         }
         catch (const Poco::Exception& e) {
-            _logger.error("Error while parsing the box size: " + e.message());
+            reportError("Error while parsing the box size: " + e.message());
             return false;
         }
     }
     else {
-        _logger.error("Box size not found");
+        reportError("Box size not found");
         return false;
     }
 }

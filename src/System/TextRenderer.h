@@ -1,7 +1,9 @@
 #pragma once
+#include "IRenderable.h"
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <functional>
 #include <glad/glad.h>
 #include <glm/glm.hpp>
 #include <ft2build.h>
@@ -34,10 +36,10 @@ struct TextLine {
     float width = 0.0f;
 };
 
-class TextRenderer {
+class TextRenderer : public IRenderable {
 public:
     explicit TextRenderer(int id);
-    ~TextRenderer();
+    ~TextRenderer() override;
 
     // Cleans up associated OpenGL textures safely
     void clearCache();
@@ -45,8 +47,13 @@ public:
     // Layout calculation and texture binding (Must run on the main thread)
     void rebuildLayoutIfNeeded(FT_Face face);
 
-    
     void draw();
+
+    // IRenderable: rebuilds the layout if needed, then draws. Needs the face provider.
+    void render() override;
+
+    // Lets the renderer fetch its FT_Face by font path (set by the TextManager)
+    void setFaceProvider(std::function<FT_Face(const std::string&)> provider) { faceProvider = std::move(provider); }
 
     // Thread-safe data setting modifications (Triggers dirty state)
     void setText(const std::string& newText);
@@ -62,10 +69,9 @@ public:
     void setZIndex(int z);
     void setDebugLines(bool drawDebug);
 
-
     // Accessors
-    int getId() const { return id; }
-    int getZIndex() const { return zIndex; }
+    int getId() const override { return id; }
+    int getZIndex() const override { return zIndex; }
     float getFontSize() const { return desiredFontSize; }
     bool getDebugLines() const { return drawDebugLines; }
     std::string getFontPath() const { return fontPath; }
@@ -96,6 +102,8 @@ private:
     int zIndex = 0;
 
     bool isDirty = true;
+
+    std::function<FT_Face(const std::string&)> faceProvider;
 
     // Generated layout rendering lines and local texture cache
     std::vector<TextLine> lines;

@@ -1,5 +1,7 @@
 #pragma once
 #include "TextRenderer.h"
+#include "IRenderManager.h"
+#include "RenderContext.h"
 #include <Poco/Logger.h>
 #include <unordered_map>
 #include <vector>
@@ -9,10 +11,10 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
-class TextManager {
+class TextManager : public IRenderManager {
 public:
-    TextManager();
-    ~TextManager();
+    explicit TextManager(std::shared_ptr<RenderContext> context);
+    ~TextManager() override;
 
     // Standard allocation interface for incoming client configurations
     int createTextBox(float x, float y, float width, float height);
@@ -32,21 +34,20 @@ public:
     void setDebugMode(int id, bool showDebug);
     bool hasId(int id);
 
-    // Frame execution loop target. Must only run on the Main OpenGL Loop context.
-    void renderAll();
+    // IRenderManager: drawing is driven by the RenderingManager (there is no renderAll() here anymore)
+    std::mutex& getMutex() override { return managerMutex; }
+    void collectRenderables(std::vector<IRenderable*>& out) override;
+    void releasePending() override;
 
 private:
+    std::shared_ptr<RenderContext> context;
     FT_Library ftLibrary;
     std::unordered_map<std::string, FT_Face> loadedFaces;
     std::unordered_map<int, std::unique_ptr<TextRenderer>> textRenderers;
+    std::vector<std::unique_ptr<TextRenderer>> trash; // removed, destroyed on the GL thread
 
     std::mutex managerMutex;
-    int nextId = 1;
     Poco::Logger& _logger;
 
     FT_Face getFaceHandle(const std::string& fontPath);
-
-    // Cached draw order, rebuilt lazily only when boxes are added/removed or a z-index changes
-    std::vector<TextRenderer*> renderOrder;
-    bool renderOrderDirty = true;
 };

@@ -1,0 +1,243 @@
+# OpenTextProjector
+
+OpenTextProjector shows **text and video on a screen, controlled remotely**. It starts a small server and a full-screen output window. Logged-in clients send JSON commands over a WebSocket, and the program draws the result on the output display: text boxes that shrink their font to fit, and videos that are scaled to fit their box without being stretched.
+
+Typical uses are a second screen or projector for church services, events, presentations or signage, where the content is changed from a phone or laptop.
+
+## Features
+
+- Remote control with JSON commands over a WebSocket (see [Commands](#commands))
+- Any number of **text boxes** with font, size, color, alignment (left, center, right), line spacing and word wrap
+- Text shrinks automatically until it fits its box
+- Any number of **videos**, looped or played once, pausable, always shown in their original proportions (no stretching)
+- One shared **z-index** for text and video, so you decide what is drawn on top
+- Every command gets a **reply**: the id of a new item, or a list of what was wrong
+- User accounts (bcrypt password hashes) and JWT login
+- Optional HTTPS
+- A help window with the server address and a QR code, shown on a second monitor when there is one
+
+## How it works
+
+```
+ client ──WebSocket──▶ server ──▶ command queue ──▶ CommandProcessor ──▶ TextManager  ─┐
+   ▲   (JWT login)                                   (worker thread)  └─▶ VideoManager ─┤
+   └────────────────────── reply (JSON) ◀─────────────┘                                 ▼
+                                      output window ◀── RenderingManager (draws all in z-order)
+```
+
+Commands are processed on a worker thread, and the result is sent back to the client that sent the command. The `RenderingManager` runs on the main OpenGL thread and draws all text boxes and videos in one pass, sorted by z-index. Text boxes and videos share one id counter, so an id is never used twice.
+
+## Building
+
+Requirements: a C++17 compiler, CMake 3.21 or newer, [vcpkg](https://vcpkg.io) with `VCPKG_ROOT` set, and OpenSSL. The first configure needs internet access: vcpkg installs `glfw3`, `glm`, `glad` and `ffmpeg` (listed in `vcpkg.json`), and CMake downloads Poco, FreeType, libdatachannel and Bcrypt.cpp.
+
+```
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+(If `VCPKG_ROOT` is not set, add `-DCMAKE_TOOLCHAIN_FILE=<path to vcpkg>/scripts/buildsystems/vcpkg.cmake`.)
+
+Platform notes:
+
+- **Linux (Debian/Ubuntu):** `sudo apt install build-essential cmake pkg-config libssl-dev libgl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev`
+- **macOS (Homebrew):** `brew install cmake pkg-config openssl@3`, and add `-DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3)` to the configure command.
+- **Windows:** Visual Studio 2022 with the C++ workload. Use `cmake --build build --config Release`.
+
+The build copies `OpenTextProjector.properties` and the `resources/` folder next to the executable. `cpack` creates an installer (NSIS on Windows, DMG on macOS, DEB and RPM on Linux).
+
+## Configuration
+
+Settings are in `OpenTextProjector.properties`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `server.use_https` | `false` | `true` serves HTTPS/WSS using the certificate below |
+| `server.port` | `8080` | Port for HTTP |
+| `server.https_port` | `8443` | Port for HTTPS |
+| `ssl.certificate_file` | | Certificate file (`.pem`), needed for HTTPS |
+| `ssl.private_key_file` | | Private key file (`.pem`), needed for HTTPS |
+| `db.connection_string` | | SQLite file for user accounts, for example `users.db` |
+| `jwt.secret` | | Secret that signs login tokens. **Change it and keep it private.** |
+| `jwt.expiration_hours` | | How long a login token is valid |
+| `app.hostname` | auto | Address shown in the help window. If empty, the first active IPv4 address plus the server port is used. A value you set is shown exactly as written, so include the port if needed |
+| `app.showhelp` | `true` | Show the help window at start. "Never show again" in that window sets it to `false` |
+
+## Resources
+
+```
+resources/
+├── fonts/    TrueType fonts. Included: Raleway (default) and Roboto
+└── videos/   Video files that clients can play
+```
+
+Fonts are chosen by file name without `.ttf`. Videos are chosen by file name. Any container and codec that FFmpeg can decode works (MP4/H.264, WebM, MKV, and others). Videos play without audio.
+
+## Connecting a client
+
+**1. Create an account** (once):
+
+```
+POST /api/register
+{"username": "alice", "password": "secret"}
+```
+
+| Status | Body |
+|---|---|
+| `201` | `{"status":"success"}` |
+| `409` | `{"error":"Username already exists"}` |
+| `400` | `{"error":"Invalid Request"}` |
+
+**2. Log in:**
+
+```
+POST /api/login
+{"username": "alice", "password": "secret"}
+```
+
+| Status | Body |
+|---|---|
+| `200` | `{"token":"<jwt>"}` |
+| `401` | `{"error":"Invalid credentials"}` |
+| `400` | `{"error":"Invalid Request"}` |
+
+**3. Open the WebSocket** with the token in the query string (`wss://` when HTTPS is on):
+
+```
+ws://<host>:<port>/api/ws?token=<jwt>
+```
+
+An invalid or expired token gets `401`. The token is checked when connecting, so an open connection keeps working after the token expires. Send one JSON object per message (text frame).
+
+Example in JavaScript:
+
+```js
+const ws = new WebSocket(`ws://${host}:8080/api/ws?token=${token}`);
+ws.onmessage = (e) => console.log(JSON.parse(e.data));
+ws.onopen = () => ws.send(JSON.stringify({
+  request_id: "1",
+  text: { text: btoa("Hello world"), box_position: [100, 100], box_size: [800, 200], alignment: "center" }
+}));
+```
+
+(`btoa` only handles Latin-1. For other characters, encode the text as UTF-8 first.)
+
+## Commands
+
+A command is a JSON object. It can contain a `"text"` object, a `"video"` object, or both (text is handled first), and an optional `"request_id"`.
+
+```json
+{ "request_id": "1", "text": { ... }, "video": { ... } }
+```
+
+- **Create or change:** a `text` or `video` object **without** `id` creates a new item. One **with** `id` changes that item, and you only send the fields you want to change.
+- **Creating needs:** `box_position` and `box_size` (and `file` for videos).
+- **Boxes:** positions and sizes are in pixels on the output screen. The origin is the **top-left** corner, `x` grows to the right and `y` grows downward.
+- **Ids:** text boxes and videos share one id counter. A `text` command only works on text ids and a `video` command only on video ids.
+- **Invalid fields:** a field with a bad value is skipped and reported in the reply. The valid fields of the same command are still applied.
+
+### Replies
+
+Every command gets exactly one reply on the same WebSocket:
+
+```json
+{ "request_id": "1", "ok": true, "text": { "id": 3, "created": true } }
+```
+
+| Field | Meaning |
+|---|---|
+| `request_id` | Copied from your command (string or number), so you can match replies to commands. Left out if you did not send one |
+| `ok` | `true` if everything was applied, `false` if anything was wrong |
+| `text` / `video` | `{"id": <id>, "created": true}` for a new item (**this is how you get the id**), `{"id": <id>, "created": false}` for a change, `{"id": <id>, "removed": true}` after a removal |
+| `errors` | A list of readable messages, only present when `ok` is `false` |
+
+A message that is not a JSON object gets a reply with `ok: false` too.
+
+Example, a failed change with a valid part still applied:
+
+```json
+{ "request_id": 7, "ok": false, "text": { "id": 3, "created": false }, "errors": ["font_size must be a number greater than 0"] }
+```
+
+### Text
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | integer | Existing text box to change. Leave out to create a new one |
+| `text` | string | The text, **UTF-8 encoded as Base64**. `\n` makes a new line |
+| `box_position` | `[x, y]` | Top-left corner of the box (required when creating) |
+| `box_size` | `[width, height]` | Size of the box, both greater than 0 (required when creating) |
+| `font` | string | Font file name in `resources/fonts/` without `.ttf` (default `Raleway`). Unknown fonts are ignored |
+| `font_size` | number | Wanted size in pixels, greater than 0 (default `32`). The text shrinks if it does not fit |
+| `font_color` | `[r, g, b, a]` | Four numbers from `0.0` to `1.0` (default white) |
+| `alignment` | string | `"left"` (default), `"center"` or `"right"` |
+| `line_spacing` | number | Line height as a multiple of the font size, greater than 0 (default `1.2`) |
+| `word_wrap` | boolean | Wrap long lines at the box width (default `true`) |
+| `z_index` | integer | Drawing order, `0` or higher (default `0`). Higher values are drawn on top |
+| `debug` | boolean | Draws a red outline around the box |
+| `remove` | boolean | `true` deletes the text box. Needs `id`, other fields are ignored |
+
+Create a centered white text box (the text is `Hello world`):
+
+```json
+{
+  "request_id": "1",
+  "text": {
+    "text": "SGVsbG8gd29ybGQ=",
+    "box_position": [100, 100],
+    "box_size": [800, 200],
+    "font_size": 64,
+    "font_color": [1, 1, 1, 1],
+    "alignment": "center",
+    "z_index": 5
+  }
+}
+```
+
+Move it and right-align it, then delete it:
+
+```json
+{ "text": { "id": 1, "box_position": [200, 150], "alignment": "right" } }
+{ "text": { "id": 1, "remove": true } }
+```
+
+### Video
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | integer | Existing video to change. Leave out to create a new one |
+| `file` | string | File name inside `resources/videos/`, for example `"intro.mp4"` (required when creating). Only plain file names of existing files are accepted, no paths and no URLs |
+| `box_position` | `[x, y]` | Top-left corner of the box (required when creating) |
+| `box_size` | `[width, height]` | Size of the box, both greater than 0 (required when creating) |
+| `z_index` | integer | Drawing order, `0` or higher (default `0`). Higher values are drawn on top |
+| `loop` | boolean | Restart when the video ends (default `true`). With `false` the last frame stays on screen |
+| `paused` | boolean | `true` pauses, `false` resumes |
+| `remove` | boolean | `true` stops and deletes the video. Needs `id`, other fields are ignored |
+
+The video always keeps its proportions. It is scaled as large as possible while still fitting completely inside the box, and centered in it. If the box has a different shape than the video, the unused space is transparent and shows what is behind it (for example text with a lower z-index).
+
+Play a looping video in the left half of a 1920x1080 screen, then pause it:
+
+```json
+{ "video": { "file": "intro.mp4", "box_position": [0, 0], "box_size": [960, 1080], "z_index": 0 } }
+{ "video": { "id": 2, "paused": true } }
+```
+
+### Z-index
+
+Text boxes and videos share one drawing order. Items with a lower `z_index` are drawn first and items with a higher one are drawn over them. Items with the same `z_index` are drawn in the order they were created. For example, a title with `z_index: 10` stays visible on top of a video with `z_index: 0`.
+
+## Logs
+
+Debug builds log to the console. Release builds log to `log.txt` (rotated at 5 MB).
+
+## Security notes
+
+- **Registration is open.** Anyone who can reach the server can create an account and control the display. Run it on a trusted network, or restrict access with a firewall or reverse proxy.
+- Change `jwt.secret` before using the server on a network, and keep it out of version control.
+- Without HTTPS, passwords and login tokens travel unencrypted, and the token is part of the WebSocket URL. Use `server.use_https` or a TLS reverse proxy outside a trusted network.
+- Video commands only accept plain file names from `resources/videos/`, and FFmpeg is limited to local files.
+
+## License
+
+See the [LICENSE](LICENSE) file.

@@ -227,6 +227,14 @@ void TextRenderer::draw() {
     }
 }
 
+void TextRenderer::render() {
+    if (!faceProvider) return;
+    FT_Face face = faceProvider(fontPath);
+    if (!face) return;
+    rebuildLayoutIfNeeded(face);
+    draw();
+}
+
 // Setter implementations targeting the conditional dirty state update
 void TextRenderer::setText(const std::string& newText) { if (text != newText) { text = newText; isDirty = true; } }
 void TextRenderer::setBoxDimensions(float x, float y, float width, float height) { boxX = x; boxY = y; boxWidth = width; boxHeight = height; isDirty = true; }

@@ -4,7 +4,8 @@
 #include <filesystem>
 #include <tuple>
 
-TextManager::TextManager() : _logger(Poco::Logger::get("TextManager")) {
+TextManager::TextManager(std::shared_ptr<RenderContext> context)
+    : context(std::move(context)), _logger(Poco::Logger::get("TextManager")) {
     if (FT_Init_FreeType(&ftLibrary)) {
         _logger.critical("CRITICAL ERROR: Failed initialization of FreeType pipeline reference.");
         exit(1);
@@ -12,12 +13,16 @@ TextManager::TextManager() : _logger(Poco::Logger::get("TextManager")) {
 }
 
 TextManager::~TextManager() {
+    // Renderers go first: they do not need the faces, but nothing may use a face after it is freed
+    textRenderers.clear();
+    trash.clear();
     for (auto& pair : loadedFaces) {
         FT_Done_Face(pair.second);
     }
     FT_Done_FreeType(ftLibrary);
 }
 
+// Only called from render() on the GL thread while managerMutex is held
 FT_Face TextManager::getFaceHandle(const std::string& fontPath) {
     if (loadedFaces.find(fontPath) != loadedFaces.end()) {
         return loadedFaces[fontPath];
@@ -34,11 +39,12 @@ FT_Face TextManager::getFaceHandle(const std::string& fontPath) {
 
 int TextManager::createTextBox(float x, float y, float width, float height) {
     std::lock_guard<std::mutex> lock(managerMutex);
-    int id = nextId++;
+    int id = context->allocateId();
     auto renderer = std::make_unique<TextRenderer>(id);
     renderer->setBoxDimensions(x, y, width, height);
+    renderer->setFaceProvider([this](const std::string& path) { return getFaceHandle(path); });
     textRenderers[id] = std::move(renderer);
-    renderOrderDirty = true;
+    context->markOrderDirty();
     _logger.debug("Created text box at x: %.2f, y: %.2f, width: %.2f, height: %.2f, id: %d",
         static_cast<double>(x),
         static_cast<double>(y),
@@ -49,9 +55,12 @@ int TextManager::createTextBox(float x, float y, float width, float height) {
 
 void TextManager::removeTextBox(int id) {
     std::lock_guard<std::mutex> lock(managerMutex);
-    if (textRenderers.erase(id) > 0) {
-        renderOrderDirty = true; // renderOrder now holds a dangling pointer; it is rebuilt before next use
-    }
+    auto it = textRenderers.find(id);
+    if (it == textRenderers.end()) return;
+    // Don't destroy here: ~TextRenderer deletes GL textures, which must happen on the GL thread.
+    trash.push_back(std::move(it->second));
+    textRenderers.erase(it);
+    context->markOrderDirty();
 }
 
 // Thread-safe command routing endpoints
@@ -160,7 +169,7 @@ void TextManager::setZIndex(int id, int zIndex) {
     if (it != textRenderers.end()) {
         if (it->second->getZIndex() != zIndex) {
             it->second->setZIndex(zIndex);
-            renderOrderDirty = true;
+            context->markOrderDirty();
             _logger.debug("@%d: Set Z index to: %d", id, zIndex);
         }
     }
@@ -182,48 +191,12 @@ bool TextManager::hasId(int id) {
     return textRenderers.find(id) != textRenderers.end();
 }
 
-void TextManager::renderAll() {
-    std::lock_guard<std::mutex> lock(managerMutex);
-
-    // Re-sort only when something changed. Ties are broken by id (creation order),
-    // because unordered_map iteration order is arbitrary and would make equal z-indices flicker.
-    if (renderOrderDirty) {
-        renderOrder.clear();
-        renderOrder.reserve(textRenderers.size());
-        for (auto& pair : textRenderers) {
-            renderOrder.push_back(pair.second.get());
-        }
-        std::sort(renderOrder.begin(), renderOrder.end(), [](const TextRenderer* a, const TextRenderer* b) {
-            if (a->getZIndex() != b->getZIndex()) return a->getZIndex() < b->getZIndex();
-            return a->getId() < b->getId();
-        });
-        renderOrderDirty = false;
+void TextManager::collectRenderables(std::vector<IRenderable*>& out) {
+    for (auto& pair : textRenderers) {
+        out.push_back(pair.second.get());
     }
+}
 
-    // Establish layout matrix projections tailored around viewport details
-    GLint viewport[4];
-    glGetIntegerv(GL_VIEWPORT, viewport);
-
-    glMatrixMode(GL_PROJECTION);
-    glPushMatrix();
-    glLoadIdentity();
-    glOrtho(0.0, viewport[2], viewport[3], 0.0, -1.0, 1.0); // Top-left origin
-
-    glMatrixMode(GL_MODELVIEW);
-    glPushMatrix();
-    glLoadIdentity();
-
-    // Lowest z-index first, so higher values end up on top
-    for (TextRenderer* renderer : renderOrder) {
-        FT_Face face = getFaceHandle(renderer->getFontPath());
-        if (face) {
-            renderer->rebuildLayoutIfNeeded(face);
-            renderer->draw();
-        }
-    }
-
-    glMatrixMode(GL_PROJECTION);
-    glPopMatrix();
-    glMatrixMode(GL_MODELVIEW);
-    glPopMatrix();
+void TextManager::releasePending() {
+    trash.clear();
 }
