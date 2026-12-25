@@ -24,17 +24,17 @@ void MonitorManager::init() {
 }
 
 void MonitorManager::refreshMonitors() {
-    std::unique_lock lock(mtx); // Write lock
-
-    monitors.clear();
-    int count;
+    // Ask GLFW first (main thread), then update our state under the lock
+    std::vector<MonitorInfo> found;
+    int count = 0;
     GLFWmonitor** glfwMonitors = glfwGetMonitors(&count);
     GLFWmonitor* primary = glfwGetPrimaryMonitor();
 
     for (int i = 0; i < count; i++) {
         MonitorInfo info;
         info.handle = glfwMonitors[i];
-        info.name = glfwGetMonitorName(glfwMonitors[i]);
+        const char* name = glfwGetMonitorName(glfwMonitors[i]);
+        info.name = name ? name : "Unknown monitor";
 
         const GLFWvidmode* mode = glfwGetVideoMode(glfwMonitors[i]);
         if (mode) {
@@ -44,22 +44,49 @@ void MonitorManager::refreshMonitors() {
         }
 
         glfwGetMonitorPos(glfwMonitors[i], &info.xpos, &info.ypos);
-        monitors.push_back(info);
-
-        if (activeMonitorIndex == -1) { // first time start, set the primary as active
-            if (glfwMonitors[i] == primary) {
-                activeMonitorIndex = i;
-            }
-        }
+        found.push_back(info);
     }
 
-    // Reset active monitor to primary if the previous active one was unplugged
-    if (activeMonitorIndex >= monitors.size()) {
-        activeMonitorIndex = 0;
+    std::unique_lock lock(mtx); // Write lock
+    applyMonitorList(std::move(found), primary);
+}
+
+void MonitorManager::applyMonitorList(std::vector<MonitorInfo> found, GLFWmonitor* primary) {
+    GLFWmonitor* previousActive = nullptr;
+    if (activeMonitorIndex >= 0 && activeMonitorIndex < static_cast<int>(monitors.size())) {
+        previousActive = monitors[activeMonitorIndex].handle;
+    }
+
+    // A monitor that stays connected keeps its id; new monitors get a new one
+    std::unordered_map<GLFWmonitor*, int> newIds;
+    for (auto& info : found) {
+        auto it = monitorIds.find(info.handle);
+        info.id = (it != monitorIds.end()) ? it->second : nextMonitorId++;
+        newIds[info.handle] = info.id;
+    }
+    monitorIds = std::move(newIds);
+    monitors = std::move(found);
+
+    // Keep the same monitor active. If it is gone (or this is the first run), use the primary one.
+    int newIndex = -1;
+    for (int i = 0; i < static_cast<int>(monitors.size()); i++) {
+        if (previousActive && monitors[i].handle == previousActive) newIndex = i;
+    }
+    if (newIndex < 0) {
+        for (int i = 0; i < static_cast<int>(monitors.size()); i++) {
+            if (monitors[i].handle == primary) newIndex = i;
+        }
+    }
+    if (newIndex < 0 && !monitors.empty()) newIndex = 0;
+    activeMonitorIndex = newIndex;
+
+    // The active monitor was unplugged: tell the listener (not on the very first run)
+    if (previousActive && newIndex >= 0 && monitors[newIndex].handle != previousActive && activeChangedCallback) {
+        activeChangedCallback(monitors[newIndex]);
     }
 }
 
-void MonitorManager::onMonitorEvent(GLFWmonitor* monitor, int event) {
+void MonitorManager::onMonitorEvent(GLFWmonitor* /*monitor*/, int event) {
     if (event == GLFW_CONNECTED || event == GLFW_DISCONNECTED) {
         // A monitor was plugged or unplugged. Rebuild the list.
         // NOTE: This callback is fired ON THE MAIN THREAD during glfwPollEvents().
@@ -74,17 +101,31 @@ std::vector<MonitorInfo> MonitorManager::getMonitors() const {
 
 MonitorInfo MonitorManager::getActiveMonitor() const {
     std::shared_lock lock(mtx);
-    if (monitors.empty()) return MonitorInfo{};
+    if (activeMonitorIndex < 0 || activeMonitorIndex >= static_cast<int>(monitors.size())) return MonitorInfo{};
     return monitors[activeMonitorIndex];
 }
 
-bool MonitorManager::setActiveMonitor(const std::string& monitorName) {
+bool MonitorManager::activate(int index) {
+    if (index != activeMonitorIndex) {
+        activeMonitorIndex = index;
+        if (activeChangedCallback) {
+            activeChangedCallback(monitors[index]);
+        }
+    }
+    return true;
+}
+
+bool MonitorManager::setActiveMonitorById(int id) {
     std::unique_lock lock(mtx);
     for (size_t i = 0; i < monitors.size(); ++i) {
-        if (monitors[i].name == monitorName) {
-            activeMonitorIndex = i;
-            return true;
+        if (monitors[i].id == id) {
+            return activate(static_cast<int>(i));
         }
     }
     return false; // Monitor not found
+}
+
+void MonitorManager::setActiveMonitorChangedCallback(std::function<void(const MonitorInfo&)> callback) {
+    std::unique_lock lock(mtx);
+    activeChangedCallback = std::move(callback);
 }

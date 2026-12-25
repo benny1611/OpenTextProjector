@@ -30,6 +30,7 @@ public:
     std::mutex& getMutex() override { return managerMutex; }
     void collectRenderables(std::vector<IRenderable*>& out) override;
     void releasePending() override;
+    void rescale(float scaleX, float scaleY) override;
 
 private:
     std::shared_ptr<RenderContext> context;

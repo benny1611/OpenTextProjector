@@ -104,6 +104,12 @@ void VideoManager::collectRenderables(std::vector<IRenderable*>& out) {
     }
 }
 
+void VideoManager::rescale(float scaleX, float scaleY) {
+    for (auto& pair : videos) {
+        pair.second->rescale(scaleX, scaleY);
+    }
+}
+
 void VideoManager::releasePending() {
     trash.clear();
 }

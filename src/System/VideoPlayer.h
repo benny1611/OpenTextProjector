@@ -34,6 +34,7 @@ public:
     void setBoxPosition(float x, float y) { boxX = x; boxY = y; }
     void setBoxSize(float width, float height) { boxWidth = width; boxHeight = height; }
     void setZIndex(int z) { zIndex = z; }
+    void rescale(float scaleX, float scaleY) { boxX *= scaleX; boxY *= scaleY; boxWidth *= scaleX; boxHeight *= scaleY; }
     std::pair<float, float> getBoxPosition() const { return { boxX, boxY }; }
     std::pair<float, float> getBoxSize() const { return { boxWidth, boxHeight }; }
 

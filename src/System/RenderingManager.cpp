@@ -22,6 +22,34 @@ void RenderingManager::rebuildRenderOrder() {
     });
 }
 
+void RenderingManager::setScreenSize(float width, float height) {
+    if (width <= 0.0f || height <= 0.0f) return;
+
+    std::lock_guard<std::mutex> screenLock(screenMutex);
+    if (screenWidth <= 0.0f || screenHeight <= 0.0f) {
+        screenWidth = width;
+        screenHeight = height;
+        return;
+    }
+    if (width == screenWidth && height == screenHeight) return;
+
+    const float scaleX = width / screenWidth;
+    const float scaleY = height / screenHeight;
+
+    // Same lock order as renderAll(): all manager mutexes, in registration order
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(managers.size());
+    for (auto& manager : managers) {
+        locks.emplace_back(manager->getMutex());
+    }
+    for (auto& manager : managers) {
+        manager->rescale(scaleX, scaleY);
+    }
+
+    screenWidth = width;
+    screenHeight = height;
+}
+
 void RenderingManager::renderAll() {
     // Hold every manager's mutex for the whole frame. Locks are always taken in registration order and
     // setters only ever take one mutex, so this cannot deadlock.

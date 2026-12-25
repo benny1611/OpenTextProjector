@@ -19,4 +19,8 @@ public:
     // Destroy items that were removed since the last frame. Called on the GL thread with the
     // mutex held, because item destructors delete GL textures and must run with the GL context current.
     virtual void releasePending() = 0;
+
+    // The screen got a different size: multiply all x positions and widths by scaleX and all
+    // y positions and heights by scaleY. Called with the mutex held.
+    virtual void rescale(float scaleX, float scaleY) = 0;
 };

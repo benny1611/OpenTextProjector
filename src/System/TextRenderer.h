@@ -69,6 +69,16 @@ public:
     void setZIndex(int z);
     void setDebugLines(bool drawDebug);
 
+    // The screen size changed: boxes and the font size scale with it (the font follows the height)
+    void rescale(float scaleX, float scaleY) {
+        boxX *= scaleX;
+        boxY *= scaleY;
+        boxWidth *= scaleX;
+        boxHeight *= scaleY;
+        desiredFontSize *= scaleY;
+        isDirty = true;
+    }
+
     // Accessors
     int getId() const override { return id; }
     int getZIndex() const override { return zIndex; }

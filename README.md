@@ -11,6 +11,7 @@ Typical uses are a second screen or projector for church services, events, prese
 - Text shrinks automatically until it fits its box
 - Any number of **videos**, looped or played once, pausable, always shown in their original proportions (no stretching)
 - One shared **z-index** for text and video, so you decide what is drawn on top
+- **Monitor switching**: list the connected monitors and move the output to another one. Everything on screen keeps its relative place (see [Monitor](#monitor))
 - Every command gets a **reply**: the id of a new item, or a list of what was wrong
 - User accounts (bcrypt password hashes) and JWT login
 - Optional HTTPS
@@ -25,7 +26,7 @@ Typical uses are a second screen or projector for church services, events, prese
                                       output window ◀── RenderingManager (draws all in z-order)
 ```
 
-Commands are processed on a worker thread, and the result is sent back to the client that sent the command. The `RenderingManager` runs on the main OpenGL thread and draws all text boxes and videos in one pass, sorted by z-index. Text boxes and videos share one id counter, so an id is never used twice.
+Commands are processed on a worker thread, and the result is sent back to the client that sent the command. When the active monitor changes, the `RenderingManager` rescales every item to the new resolution, so items keep their relative place. The `RenderingManager` runs on the main OpenGL thread and draws all text boxes and videos in one pass, sorted by z-index. Text boxes and videos share one id counter, so an id is never used twice.
 
 ## Building
 
@@ -124,10 +125,10 @@ ws.onopen = () => ws.send(JSON.stringify({
 
 ## Commands
 
-A command is a JSON object. It can contain a `"text"` object, a `"video"` object, or both (text is handled first), and an optional `"request_id"`.
+A command is a JSON object. It can contain a `"monitor"`, a `"text"` and/or a `"video"` object, and an optional `"request_id"`. They are handled in that order: monitor, then text, then video.
 
 ```json
-{ "request_id": "1", "text": { ... }, "video": { ... } }
+{ "request_id": "1", "monitor": { ... }, "text": { ... }, "video": { ... } }
 ```
 
 - **Create or change:** a `text` or `video` object **without** `id` creates a new item. One **with** `id` changes that item, and you only send the fields you want to change.
@@ -148,6 +149,8 @@ Every command gets exactly one reply on the same WebSocket:
 |---|---|
 | `request_id` | Copied from your command (string or number), so you can match replies to commands. Left out if you did not send one |
 | `ok` | `true` if everything was applied, `false` if anything was wrong |
+| `monitor` | The monitor that is now active, after a switch (see [Monitor](#monitor)) |
+| `monitors` | The list of all monitors, when you asked for it with `"list": true` |
 | `text` / `video` | `{"id": <id>, "created": true}` for a new item (**this is how you get the id**), `{"id": <id>, "created": false}` for a change, `{"id": <id>, "removed": true}` after a removal |
 | `errors` | A list of readable messages, only present when `ok` is `false` |
 
@@ -222,6 +225,61 @@ Play a looping video in the left half of a 1920x1080 screen, then pause it:
 { "video": { "file": "intro.mp4", "box_position": [0, 0], "box_size": [960, 1080], "z_index": 0 } }
 { "video": { "id": 2, "paused": true } }
 ```
+
+### Monitor
+
+The output goes to one monitor at a time (the primary monitor when the program starts). Use the `monitor` command to get the list of monitors, for example for a dropdown menu in your client, and to move the output to another one.
+
+| Field | Type | Description |
+|---|---|---|
+| `list` | boolean | `true` returns all connected monitors in the reply, in `monitors` |
+| `id` | integer | Switches the output to the monitor with this id. The reply contains the now active monitor in `monitor` |
+
+You can send both in one command. The switch is done first, so the list already shows the new active monitor.
+
+Get the monitors:
+
+```json
+{ "request_id": "1", "monitor": { "list": true } }
+```
+
+```json
+{
+  "request_id": "1",
+  "ok": true,
+  "monitors": [
+    { "id": 0, "name": "DELL U2720Q", "width": 3840, "height": 2160, "refresh_rate": 60, "x": 0, "y": 0, "active": true },
+    { "id": 1, "name": "EPSON Projector", "width": 1920, "height": 1080, "refresh_rate": 60, "x": 3840, "y": 0, "active": false }
+  ]
+}
+```
+
+| Field | Description |
+|---|---|
+| `id` | Use this in the `id` field to switch. Two identical monitors have the same name, but different ids |
+| `name` | Name reported by the operating system |
+| `width`, `height` | Resolution in pixels. This is also the coordinate space of text boxes and videos on that monitor |
+| `refresh_rate` | In Hz. Left out if unknown |
+| `x`, `y` | Position of the monitor in the desktop layout of the operating system |
+| `active` | `true` for the monitor that currently shows the output |
+
+Switch to monitor 1:
+
+```json
+{ "request_id": "2", "monitor": { "id": 1 } }
+```
+
+An id that does not exist is rejected and nothing changes (`ok: false` with an error). Switching to the monitor that is already active does nothing. The output window moves to the new monitor within a frame, and the reply is sent as soon as the switch is accepted.
+
+**Ids** stay the same for as long as the monitor stays connected. A monitor that is plugged in later gets a new id, and ids are never reused, so list the monitors again after plugging or unplugging one.
+
+**Items keep their relative place.** When the monitor changes, every text box and video is moved and resized by the ratio of the two resolutions, so its position and size stay the same *percentage* of the screen. A box that starts 10% from the left, 15% from the top and is 10% of the screen wide stays exactly there on the new monitor, whatever its resolution. Details:
+
+- Text font sizes are scaled by the height ratio, so the text keeps its relative size. Text still shrinks automatically if it does not fit its box.
+- If the monitors have different aspect ratios (for example 16:9 and 4:3), the boxes are stretched in proportion with the screen. Videos still keep their own proportions inside their box.
+- The change is reversible. When you switch back, items return to their exact earlier positions, and changes you made while on the other monitor are carried back too. Nothing needs to be stored per monitor.
+- **All coordinates you send are always in pixels of the currently active monitor.** After a switch, use the resolution of the new monitor (from the reply). In a command that contains both a `monitor` and a `text` or `video` object, the new items already use the new monitor's coordinates.
+- If the active monitor is **unplugged**, the output falls back to the primary monitor and the items are rescaled in the same way.
 
 ### Z-index
 

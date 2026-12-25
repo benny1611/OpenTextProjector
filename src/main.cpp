@@ -33,8 +33,6 @@
 #include <Poco/Message.h>
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
-#include <ft2build.h>
-#include <freetype/freetype.h>
 
 #include <iostream>
 #include <csignal>
@@ -262,6 +260,13 @@ int main() {
     container->registerService<RenderingManager>(renderingManager);
     container->registerService<TextManager>(textManager);
     container->registerService<VideoManager>(videoManager);
+
+    // Items keep their place relative to the screen when the active monitor changes
+    // (a client switches it, or the active monitor is unplugged)
+    renderingManager->setScreenSize(static_cast<float>(primary.width), static_cast<float>(primary.height));
+    monitorManager->setActiveMonitorChangedCallback([renderingManager](const MonitorInfo& monitor) {
+        renderingManager->setScreenSize(static_cast<float>(monitor.width), static_cast<float>(monitor.height));
+    });
     
     int id = textManager->createTextBox(200, 200, 200, 200);
     textManager->setText(id, "test!!");

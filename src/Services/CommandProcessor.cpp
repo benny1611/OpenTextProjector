@@ -69,6 +69,14 @@ void CommandProcessor::applyCommand(const Command& cmd) {
 
     bool handled = false;
 
+    // Monitor first: a command that switches the monitor and also creates or moves items
+    // then uses the coordinates of the new screen.
+    if (data->has("monitor")) {
+        _logger.debug("Handling monitor");
+        handled = true;
+        handleMonitor(data);
+    }
+
     if (data->has("text")) {
         _logger.debug("Handling text");
         handled = true;
@@ -82,7 +90,7 @@ void CommandProcessor::applyCommand(const Command& cmd) {
     }
 
     if (!handled) {
-        reportError("Unknown command: expected a \"text\" and/or a \"video\" object");
+        reportError("Unknown command: expected a \"monitor\", \"text\" and/or \"video\" object");
     }
 
     finishCommand(cmd);
@@ -141,6 +149,7 @@ bool CommandProcessor::allManagersPresent() {
     bool result = true;
     result = ensureManager(_textManager, "text manager") && result;
     result = ensureManager(_videoManager, "video manager") && result;
+    result = ensureManager(_monitorManager, "monitor manager") && result;
     return result;
 }
 
@@ -327,6 +336,74 @@ void CommandProcessor::handleText(Poco::JSON::Object::Ptr data) {
             } else {
                 reportError("zIndex must be positive");
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Monitor
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+    Poco::JSON::Object::Ptr monitorToJson(const MonitorInfo& monitor, bool active) {
+        Poco::JSON::Object::Ptr json = new Poco::JSON::Object;
+        json->set("id", monitor.id);
+        json->set("name", monitor.name);
+        json->set("width", monitor.width);
+        json->set("height", monitor.height);
+        if (monitor.refreshRate > 0) {
+            json->set("refresh_rate", monitor.refreshRate);
+        }
+        json->set("x", monitor.xpos);
+        json->set("y", monitor.ypos);
+        json->set("active", active);
+        return json;
+    }
+}
+
+void CommandProcessor::handleMonitor(Poco::JSON::Object::Ptr data) {
+    Poco::JSON::Object::Ptr monitorObject;
+    try {
+        monitorObject = data->getObject("monitor");
+    } catch (const Poco::Exception&) {
+        reportError("Could not parse the monitor object");
+        return;
+    }
+    if (!monitorObject) {
+        reportError("The monitor value must be a JSON object");
+        return;
+    }
+    if (!monitorObject->has("id") && !monitorObject->has("list")) {
+        reportError("monitor needs an \"id\" (to switch) and/or \"list\": true (to get the monitors)");
+        return;
+    }
+
+    // Switch first, so a list in the same command already shows the new active monitor
+    if (monitorObject->has("id")) {
+        std::optional<int> idOptional = tryToGet<int>(monitorObject, "id");
+        if (!idOptional.has_value()) {
+            reportError("monitor id must be an integer");
+        } else if (!_monitorManager->setActiveMonitorById(idOptional.value())) {
+            reportError("No monitor with id " + std::to_string(idOptional.value()) +
+                        ". Send {\"monitor\": {\"list\": true}} to get the available monitors");
+        } else {
+            // The items were already rescaled for the new screen by the MonitorManager callback.
+            // The output window itself is moved by the main loop within a frame.
+            _reply->set("monitor", monitorToJson(_monitorManager->getActiveMonitor(), true));
+        }
+    }
+
+    if (monitorObject->has("list")) {
+        std::optional<bool> listOptional = tryToGet<bool>(monitorObject, "list");
+        if (!listOptional.has_value()) {
+            reportError("list must be true or false");
+        } else if (listOptional.value()) {
+            MonitorInfo active = _monitorManager->getActiveMonitor();
+            Poco::JSON::Array::Ptr monitors = new Poco::JSON::Array;
+            for (const auto& monitor : _monitorManager->getMonitors()) {
+                monitors->add(monitorToJson(monitor, monitor.id == active.id));
+            }
+            _reply->set("monitors", monitors);
         }
     }
 }

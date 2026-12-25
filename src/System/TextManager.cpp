@@ -75,7 +75,7 @@ void TextManager::setText(int id, const std::string& text) {
 }
 
 /**
-* Sets the box position without checking of it's actually on the screen. I.e. a user can set the position posiztion outside of the visible area
+* Sets the box position without checking of it's actually on the screen. I.e. a user can set the position outside of the visible area
 * TODO: pass the monitor manager to the constructor and check for such cases
 */
 void TextManager::setBoxPosition(int id, float x, float y) {
@@ -194,6 +194,12 @@ bool TextManager::hasId(int id) {
 void TextManager::collectRenderables(std::vector<IRenderable*>& out) {
     for (auto& pair : textRenderers) {
         out.push_back(pair.second.get());
+    }
+}
+
+void TextManager::rescale(float scaleX, float scaleY) {
+    for (auto& pair : textRenderers) {
+        pair.second->rescale(scaleX, scaleY);
     }
 }
 

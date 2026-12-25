@@ -13,6 +13,7 @@
 #include "../Core/DIContainer.h"
 #include "../System/TextManager.h"
 #include "../System/VideoManager.h"
+#include "../System/MonitorManager.h"
 
 class CommandProcessor {
 public:
@@ -27,6 +28,7 @@ private:
     void applyCommand(const Command& cmd);
     void handleText(Poco::JSON::Object::Ptr data);
     void handleVideo(Poco::JSON::Object::Ptr data);
+    void handleMonitor(Poco::JSON::Object::Ptr data);
     bool resolveBoxPosition(Poco::JSON::Object::Ptr object, float& x, float& y);
     bool resolveBoxSize(Poco::JSON::Object::Ptr object, float& width, float& height);
     bool allManagersPresent();
@@ -43,6 +45,7 @@ private:
     std::shared_ptr<DIContainer> _diContainer;
     std::shared_ptr<TextManager> _textManager = nullptr;
     std::shared_ptr<VideoManager> _videoManager = nullptr;
+    std::shared_ptr<MonitorManager> _monitorManager = nullptr;
     // State of the command that is currently being processed (the worker thread handles one at a time)
     std::vector<std::string> _errors;
     Poco::JSON::Object::Ptr _reply;
