@@ -10,6 +10,8 @@
 #include "UI/AppWindow.h"
 #include "System/MonitorManager.h"
 #include "System/TextManager.h"
+#include "Upload/UploadRegistry.h"
+#include "Upload/UploadTypes.h"
 #include "System/RenderingManager.h"
 #include "System/VideoManager.h"
 
@@ -33,6 +35,8 @@
 #include <Poco/Message.h>
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
+#include <ft2build.h>
+#include <freetype/freetype.h>
 
 #include <iostream>
 #include <csignal>
@@ -147,7 +151,17 @@ int main() {
     auto appConfig = std::make_shared<AppConfig>();
     appConfig->jwtSecret = config->getString("jwt.secret");
     appConfig->jwtExpHours = config->getInt("jwt.expiration_hours");
+    appConfig->registrationEnabled = config->getBool("auth.registration_enabled", true);
+    logger.information(std::string("Registration is ") + (appConfig->registrationEnabled ? "enabled" : "disabled"));
     container->registerService(appConfig);
+
+    // Uploads (fonts, videos). To support another kind of file, add one more line here (see Upload/UploadType.h)
+    const uint64_t megabyte = 1024ull * 1024ull;
+    auto uploadRegistry = std::make_shared<UploadRegistry>(
+        static_cast<uint64_t>(config->getInt("upload.min_free_mb", 100)) * megabyte);
+    uploadRegistry->add(makeFontUploadType(static_cast<uint64_t>(config->getInt("upload.max_font_mb", 20)) * megabyte));
+    uploadRegistry->add(makeVideoUploadType(static_cast<uint64_t>(config->getInt("upload.max_video_mb", 2048)) * megabyte));
+    container->registerService(uploadRegistry);
 
     // Register Repositories and Services (Dependency Injection)
     auto userRepo = std::make_shared<UserRepository>(container->resolve<Poco::Data::SessionPool>());

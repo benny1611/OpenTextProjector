@@ -13,7 +13,8 @@ Typical uses are a second screen or projector for church services, events, prese
 - One shared **z-index** for text and video, so you decide what is drawn on top
 - **Monitor switching**: list the connected monitors and move the output to another one. Everything on screen keeps its relative place (see [Monitor](#monitor))
 - Every command gets a **reply**: the id of a new item, or a list of what was wrong
-- User accounts (bcrypt password hashes) and JWT login
+- **File upload over HTTP** for fonts and videos, with a progress bar, a free-disk check before any data is sent, and a check of the file content (see [Uploading files](#uploading-files))
+- User accounts (bcrypt password hashes) and JWT login. Registration can be switched off
 - Optional HTTPS
 - A help window with the server address and a QR code, shown on a second monitor when there is one
 
@@ -60,7 +61,11 @@ Settings are in `OpenTextProjector.properties`:
 | `ssl.private_key_file` | | Private key file (`.pem`), needed for HTTPS |
 | `db.connection_string` | | SQLite file for user accounts, for example `users.db` |
 | `jwt.secret` | | Secret that signs login tokens. **Change it and keep it private.** |
-| `jwt.expiration_hours` | | How long a login token is valid |
+| `jwt.expiration_hours` | | How long a login token is valid. Expired tokens are refused |
+| `auth.registration_enabled` | `true` | `false` turns off `POST /api/register` (it answers `403`). Existing accounts keep working |
+| `upload.min_free_mb` | `100` | Free disk space that must stay free after an upload (MB) |
+| `upload.max_font_mb` | `20` | Largest font file (MB) |
+| `upload.max_video_mb` | `2048` | Largest video file (MB) |
 | `app.hostname` | auto | Address shown in the help window. If empty, the first active IPv4 address plus the server port is used. A value you set is shown exactly as written, so include the port if needed |
 | `app.showhelp` | `true` | Show the help window at start. "Never show again" in that window sets it to `false` |
 
@@ -68,11 +73,11 @@ Settings are in `OpenTextProjector.properties`:
 
 ```
 resources/
-├── fonts/    TrueType fonts. Included: Raleway (default) and Roboto
+├── fonts/    Fonts (.ttf or .otf). Included: Raleway (default) and Roboto
 └── videos/   Video files that clients can play
 ```
 
-Fonts are chosen by file name without `.ttf`. Videos are chosen by file name. Any container and codec that FFmpeg can decode works (MP4/H.264, WebM, MKV, and others). Videos play without audio.
+Clients can add files here with the [upload API](#uploading-files). Fonts are chosen by file name without `.ttf` or `.otf`. Videos are chosen by file name. Any container and codec that FFmpeg can decode works (MP4/H.264, WebM, MKV, and others). Videos play without audio.
 
 ## Connecting a client
 
@@ -170,7 +175,7 @@ Example, a failed change with a valid part still applied:
 | `text` | string | The text, **UTF-8 encoded as Base64**. `\n` makes a new line |
 | `box_position` | `[x, y]` | Top-left corner of the box (required when creating) |
 | `box_size` | `[width, height]` | Size of the box, both greater than 0 (required when creating) |
-| `font` | string | Font file name in `resources/fonts/` without `.ttf` (default `Raleway`). Unknown fonts are ignored |
+| `font` | string | Font file name in `resources/fonts/` without `.ttf` or `.otf` (default `Raleway`). Unknown fonts are ignored |
 | `font_size` | number | Wanted size in pixels, greater than 0 (default `32`). The text shrinks if it does not fit |
 | `font_color` | `[r, g, b, a]` | Four numbers from `0.0` to `1.0` (default white) |
 | `alignment` | string | `"left"` (default), `"center"` or `"right"` |
@@ -285,16 +290,145 @@ An id that does not exist is rejected and nothing changes (`ok: false` with an e
 
 Text boxes and videos share one drawing order. Items with a lower `z_index` are drawn first and items with a higher one are drawn over them. Items with the same `z_index` are drawn in the order they were created. For example, a title with `z_index: 10` stays visible on top of a video with `z_index: 0`.
 
+## Uploading files
+
+Logged-in clients can upload fonts and videos over HTTP. Files go to `resources/fonts/` and `resources/videos/`, and can then be used in `text` and `video` commands by their name.
+
+All upload requests need the login token in a header: `Authorization: Bearer <token>` (the token from `POST /api/login`). A token in the URL is not accepted.
+
+| Request | Meaning |
+|---|---|
+| `GET /api/storage` | **Preflight.** Free disk space and, per type, the size limit, the allowed extensions and how many bytes can be uploaded right now |
+| `GET /api/<type>` | List the files of a type, for example `/api/videos` |
+| `PUT /api/<type>/<file name>` | Upload. The request body is the raw file |
+| `DELETE /api/<type>/<file name>` | Delete a file |
+
+`<type>` is `fonts` or `videos`.
+
+`GET /api/storage` returns, for example:
+
+```json
+{
+  "free_bytes": 64254136320,
+  "min_free_bytes": 104857600,
+  "usable_bytes": 64149278720,
+  "types": [
+    { "name": "videos", "path": "/api/videos", "max_bytes": 2147483648,
+      "extensions": ["mp4", "m4v", "mov", "mkv", "webm", "avi"], "available_bytes": 2147483648 }
+  ]
+}
+```
+
+A successful upload answers `201` with `{"type":"videos","name":"intro.mp4","size":14733,"details":"Video: h264, 320x240"}`.
+
+### What is checked, and when
+
+1. **Before any byte of the file is read** (only the headers are looked at): the login token, the file name, the extension, the declared size (`Content-Length`) against the type limit, whether the file already exists, and whether the disk has enough free space. Free space that is needed by other uploads running at the same time is counted as taken. If you try to upload 200 MB with 100 MB free, you get `507` right away and nothing is written. The rest of the body is never read.
+2. **While receiving:** the body is streamed to a hidden temporary file (`.upload-....part`) next to the final one, never into memory. If the connection breaks or the file is not accepted, the temporary file is deleted.
+3. **After receiving, by looking inside the file** (done once):
+   - **Fonts:** the first bytes must be a real TrueType/OpenType signature, then FreeType must load the font and a glyph from it.
+   - **Videos:** FFmpeg must open it as MP4/MOV, Matroska/WebM or AVI, the container must match the extension (an MP4 renamed to `.mkv` is refused), it must contain a real video stream (audio-only files and cover-art-only files are refused), at most 8K, and the first frame must decode. FFmpeg only reads local files and gives up after 15 seconds.
+4. Only then the temporary file is renamed to its final name.
+
+### File names
+
+Letters, digits, space, `_` and `-`, then exactly one dot and an allowed extension. At most 64 characters before the dot, 100 in total. Windows device names (`CON`, `NUL`, ...) are refused. The extension is stored in lower case. Existing files are never overwritten: delete first. `Raleway.ttf`, the default font, cannot be deleted.
+
+### Status codes
+
+| Code | Meaning |
+|---|---|
+| `201` | Stored |
+| `400` | Bad file name, extension not allowed, or empty file |
+| `401` | Missing, invalid or expired token |
+| `403` | Registration is disabled (`/api/register`), or the file is protected (delete) |
+| `404` | No such URL, or no such file (delete) |
+| `405` | Wrong method for that URL |
+| `409` | The file already exists, or it is in use and cannot be deleted |
+| `411` | `Content-Length` is missing (chunked uploads are not supported) |
+| `413` | The file is bigger than the limit of its type |
+| `415` | The content is not what the name says. The `error` field tells why |
+| `507` | Not enough free disk space. `available_bytes` tells how much fits |
+
+Every error body is JSON: `{"error": "..."}`.
+
+> **Browser note:** when the server refuses an upload early (for example `507` or `413`), it stops reading the body. Some browsers then report a network error instead of showing the response. That is why you should call `GET /api/storage` first and compare with `file.size`, as the example below does. The server check stays in place as a second line of defence.
+
+### Progress bar example (browser)
+
+`fetch` cannot report upload progress, so use `XMLHttpRequest`. The percent reaches 100 when the last byte has been sent. After that the server still checks the file content, so show a "Checking file..." state until the response arrives. This stops users from thinking the page froze.
+
+```html
+<input type="file" id="file"> <progress id="bar" max="100" value="0"></progress>
+<span id="status"></span>
+<script>
+async function upload(token, type, file) {
+  const status = document.getElementById('status'), bar = document.getElementById('bar');
+  const auth = { Authorization: 'Bearer ' + token };
+
+  // 1. Preflight: nothing is uploaded yet
+  const info = await (await fetch('/api/storage', { headers: auth })).json();
+  const t = info.types.find(x => x.name === type);
+  if (file.size > t.available_bytes) {
+    status.textContent = file.size > t.max_bytes
+      ? 'File is too big (limit ' + Math.round(t.max_bytes / 1048576) + ' MB)'
+      : 'Not enough free disk space on the server';
+    return;
+  }
+
+  // 2. Upload with progress
+  const xhr = new XMLHttpRequest();
+  xhr.open('PUT', '/api/' + type + '/' + encodeURIComponent(file.name));
+  xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+  xhr.upload.onprogress = e => {
+    if (!e.lengthComputable) return;
+    const pct = Math.round(e.loaded / e.total * 100);
+    bar.value = pct;
+    status.textContent = pct < 100 ? 'Uploading ' + pct + '%' : 'Checking file...';
+  };
+  xhr.onload = () => {
+    const body = JSON.parse(xhr.responseText || '{}');
+    status.textContent = xhr.status === 201 ? 'Done: ' + body.name : 'Failed: ' + (body.error || xhr.status);
+  };
+  xhr.onerror = () => status.textContent = 'Network error';
+  xhr.send(file);   // the browser sets Content-Length itself
+}
+document.getElementById('file').onchange = e => upload(localStorage.token, 'videos', e.target.files[0]);
+</script>
+```
+
+With `curl`:
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" --data-binary @intro.mp4 http://localhost:8080/api/videos/intro.mp4
+```
+
+### Adding another type (images, GIFs, ...)
+
+Every type is one small object, an `UploadType` (`src/Upload/UploadType.h`), that holds its folder, size limit, allowed extensions, protected files and a validation function. The routes (`/api/<type>`), the size and disk checks, the temporary file handling, listing and deleting are shared and need no changes.
+
+1. Create `src/Upload/ImageUploadType.cpp` with a function `UploadType makeImageUploadType(uint64_t maxBytes)`. Copy `FontUploadType.cpp` as a template. The `validate` function gets the path of the finished temporary file and returns `ValidationResult::success("details")` or `ValidationResult::failure("why")`. Look inside the file there (check the signature bytes, then parse it).
+2. Declare it in `src/Upload/UploadTypes.h`.
+3. Register it in `main.cpp`, next to the other two:
+   ```cpp
+   uploadRegistry->add(makeImageUploadType(10ull * 1024 * 1024));
+   ```
+4. Re-run CMake once (the source files are found with a glob).
+
+The type name must not be `login`, `register`, `ws` or `storage`.
+
 ## Logs
 
 Debug builds log to the console. Release builds log to `log.txt` (rotated at 5 MB).
 
 ## Security notes
 
-- **Registration is open.** Anyone who can reach the server can create an account and control the display. Run it on a trusted network, or restrict access with a firewall or reverse proxy.
+- **Registration is open by default.** Anyone who can reach the server can create an account and control the display. Create your accounts, then set `auth.registration_enabled = false`. Or run on a trusted network, or restrict access with a firewall or reverse proxy.
+- Every logged-in user can upload and delete fonts and videos. Uploads are limited by size, by free disk space (`upload.min_free_mb` always stays free) and by content checks, but they are still a way to fill the `resources` folder, so keep registration closed on untrusted networks.
+- Uploaded files are checked by content, not by name. Font and video decoding still runs the FreeType and FFmpeg parsers on user data, so keep both libraries up to date.
 - Change `jwt.secret` before using the server on a network, and keep it out of version control.
 - Without HTTPS, passwords and login tokens travel unencrypted, and the token is part of the WebSocket URL. Use `server.use_https` or a TLS reverse proxy outside a trusted network.
-- Video commands only accept plain file names from `resources/videos/`, and FFmpeg is limited to local files.
+- Font and video commands only accept plain file names from `resources/fonts/` and `resources/videos/` (no folders, no `..`), and FFmpeg is limited to local files.
 
 ## License
 

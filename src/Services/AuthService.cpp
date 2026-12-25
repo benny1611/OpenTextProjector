@@ -40,7 +40,12 @@ std::string AuthService::loginUser(const std::string& username, const std::strin
 bool AuthService::validateToken(const std::string& jwt, std::string& sub) {
     Poco::JWT::Signer signer(_config->jwtSecret);
     try {
+        // verify() only checks the signature, so the expiration time has to be checked here.
+        // A token without a valid "exp" claim is refused too (login always sets one).
         Poco::JWT::Token token = signer.verify(jwt);
+        if (!token.payload().has("exp") || token.getExpiration() <= Poco::Timestamp()) {
+            return false;
+        }
         sub = token.payload().getValue<std::string>("sub");
         return true;
     }

@@ -6,4 +6,7 @@
 struct AppConfig {
     std::string jwtSecret;
     int jwtExpHours;
+
+    // false: POST /api/register is refused (accounts can only exist already)
+    bool registrationEnabled = true;
 };

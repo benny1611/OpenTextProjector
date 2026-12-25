@@ -125,8 +125,16 @@ void TextManager::setFontColor(int id, float r, float g, float b, float a) {
 void TextManager::setFont(int id, const std::string& fontName) {
     std::lock_guard<std::mutex> lock(managerMutex);
     if (textRenderers.find(id) != textRenderers.end()) {
-        // Construct the expected path
+        // Only plain font names: no path, so a client cannot reach files outside resources/fonts
+        if (fontName.empty() || fontName.find_first_of("/\\:") != std::string::npos || fontName.find("..") != std::string::npos) {
+            _logger.error("@%d: Invalid font name", id);
+            return;
+        }
+        // Construct the expected path (uploaded fonts can be .ttf or .otf)
         std::filesystem::path newFontPath = "resources/fonts/" + fontName + ".ttf";
+        if (!std::filesystem::exists(newFontPath)) {
+            newFontPath = "resources/fonts/" + fontName + ".otf";
+        }
         std::string newFontPathString = newFontPath.string();
         if (std::filesystem::exists(newFontPath) && std::filesystem::is_regular_file(newFontPath)) {
             std::string currentFontPath = textRenderers[id]->getFontPath();
