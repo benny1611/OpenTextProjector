@@ -35,8 +35,6 @@
 #include <Poco/Message.h>
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
-#include <ft2build.h>
-#include <freetype/freetype.h>
 
 #include <iostream>
 #include <csignal>
