@@ -84,6 +84,9 @@ public:
     int getZIndex() const override { return zIndex; }
     float getFontSize() const { return desiredFontSize; }
     bool getDebugLines() const { return drawDebugLines; }
+    float getLineSpacing() const { return lineSpacing; }
+    bool getWordWrap() const { return wordWrap; }
+    TextAlignment getAlignment() const { return alignment; }
     std::string getFontPath() const { return fontPath; }
     std::string getText() const { return text; }
     Color getColor() const { return Color(colorR, colorG, colorB, colorA); }

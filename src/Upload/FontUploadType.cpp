@@ -63,6 +63,7 @@ UploadType makeFontUploadType(uint64_t maxBytes) {
     type.directory = "resources/fonts";
     type.maxBytes = maxBytes;
     type.extensions = { "ttf", "otf" };
+    type.mimeTypes = { { "ttf", "font/ttf" }, { "otf", "font/otf" } };
     type.protectedFiles = { "Raleway.ttf" }; // the default font of text boxes and of the help window
     type.validate = validateFont;
     return type;

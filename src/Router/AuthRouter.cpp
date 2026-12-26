@@ -4,6 +4,7 @@
 #include "../Controllers/WebSocketController.h"
 #include "../Controllers/UploadController.h"
 #include "../Upload/UploadRegistry.h"
+#include "../Services/ClientHub.h"
 #include "../Services/AuthService.h"
 #include <Poco/Net/HTTPServerRequest.h>
 #include <Poco/Net/HTTPRequestHandler.h>
@@ -41,7 +42,8 @@ Poco::Net::HTTPRequestHandler* AuthRouter::createRequestHandler(const Poco::Net:
     }
     else if (request.getMethod() == "GET") {
         if (path == "/api/ws") {
-            return new WebSocketController(_container->resolve<AuthService>(), _container->resolve<ThreadSafeQueue<Command>>());
+            return new WebSocketController(_container->resolve<AuthService>(), _container->resolve<ThreadSafeQueue<Command>>(),
+                                           _container->resolve<ClientHub>(), _container->resolve<AppConfig>());
         }
     }
 
@@ -56,7 +58,8 @@ Poco::Net::HTTPRequestHandler* AuthRouter::createRequestHandler(const Poco::Net:
         }
         if (const UploadType* type = registry->find(segments[1])) {
             return new UploadController(_container->resolve<AuthService>(), registry, *type,
-                                        segments.size() == 3 ? segments[2] : std::string());
+                                        segments.size() == 3 ? segments[2] : std::string(),
+                                        _container->resolve<ClientHub>());
         }
     }
     return new NotFoundHandler();

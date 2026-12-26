@@ -1,4 +1,5 @@
 #include "VideoManager.h"
+#include <algorithm>
 #include <filesystem>
 
 extern "C" {
@@ -112,4 +113,45 @@ void VideoManager::rescale(float scaleX, float scaleY) {
 
 void VideoManager::releasePending() {
     trash.clear();
+}
+
+
+namespace {
+    Poco::JSON::Array::Ptr pair(float a, float b) {
+        Poco::JSON::Array::Ptr array = new Poco::JSON::Array;
+        array->add(static_cast<double>(a));
+        array->add(static_cast<double>(b));
+        return array;
+    }
+
+    Poco::JSON::Object::Ptr describePlayer(const VideoPlayer& player) {
+        Poco::JSON::Object::Ptr json = new Poco::JSON::Object;
+        json->set("id", player.getId());
+        json->set("file", std::filesystem::path(player.getFilePath()).filename().string());
+        auto position = player.getBoxPosition();
+        auto size = player.getBoxSize();
+        json->set("box_position", pair(position.first, position.second));
+        json->set("box_size", pair(size.first, size.second));
+        json->set("z_index", player.getZIndex());
+        json->set("loop", player.getLoop());
+        json->set("paused", player.isPaused());
+        return json;
+    }
+}
+
+Poco::JSON::Object::Ptr VideoManager::describe(int id) {
+    std::lock_guard<std::mutex> lock(managerMutex);
+    auto it = videos.find(id);
+    if (it == videos.end()) return nullptr;
+    return describePlayer(*it->second);
+}
+
+Poco::JSON::Array::Ptr VideoManager::describeAll() {
+    std::lock_guard<std::mutex> lock(managerMutex);
+    std::vector<int> ids;
+    for (const auto& entry : videos) ids.push_back(entry.first);
+    std::sort(ids.begin(), ids.end());
+    Poco::JSON::Array::Ptr all = new Poco::JSON::Array;
+    for (int id : ids) all->add(describePlayer(*videos[id]));
+    return all;
 }

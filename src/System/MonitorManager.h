@@ -40,13 +40,16 @@ public:
     std::vector<MonitorInfo> getMonitors() const;
     MonitorInfo getActiveMonitor() const;
 
-    // Thread-safe setter. It only changes which monitor is active; the main loop moves the window.
     bool setActiveMonitorById(int id);
 
     // Called whenever the active monitor changes: on a request from a client, or because the
     // active monitor was unplugged. IMPORTANT: it runs while the monitor lock is held, so it must not
     // call back into the MonitorManager.
     void setActiveMonitorChangedCallback(std::function<void(const MonitorInfo&)> callback);
+
+    // Called after a monitor was plugged or unplugged (after the list is updated, with no lock held,
+    // on the main thread). The active monitor may have changed too.
+    void setMonitorsChangedCallback(std::function<void()> callback);
 
     // Callback used by GLFW
     void onMonitorEvent(GLFWmonitor* monitor, int event);
@@ -62,4 +65,5 @@ private:
     std::unordered_map<GLFWmonitor*, int> monitorIds;
     int nextMonitorId = 0;
     std::function<void(const MonitorInfo&)> activeChangedCallback;
+    std::function<void()> monitorsChangedCallback;
 };

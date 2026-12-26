@@ -1,4 +1,8 @@
 #include "TextManager.h"
+#include <Poco/Base64Encoder.h>
+#include <algorithm>
+#include <filesystem>
+#include <sstream>
 #include <iostream>
 #include <algorithm>
 #include <filesystem>
@@ -75,7 +79,7 @@ void TextManager::setText(int id, const std::string& text) {
 }
 
 /**
-* Sets the box position without checking of it's actually on the screen. I.e. a user can set the position outside of the visible area
+* Sets the box position without checking of it's actually on the screen. I.e. a user can set the position posiztion outside of the visible area
 * TODO: pass the monitor manager to the constructor and check for such cases
 */
 void TextManager::setBoxPosition(int id, float x, float y) {
@@ -213,4 +217,68 @@ void TextManager::rescale(float scaleX, float scaleY) {
 
 void TextManager::releasePending() {
     trash.clear();
+}
+
+
+namespace {
+    std::string toBase64(const std::string& text) {
+        std::ostringstream out;
+        Poco::Base64Encoder encoder(out);
+        encoder.rdbuf()->setLineLength(0); // one line, no line breaks
+        encoder << text;
+        encoder.close();
+        return out.str();
+    }
+
+    Poco::JSON::Array::Ptr pair(float a, float b) {
+        Poco::JSON::Array::Ptr array = new Poco::JSON::Array;
+        array->add(static_cast<double>(a));
+        array->add(static_cast<double>(b));
+        return array;
+    }
+
+    Poco::JSON::Object::Ptr describeRenderer(const TextRenderer& renderer) {
+        Poco::JSON::Object::Ptr json = new Poco::JSON::Object;
+        json->set("id", renderer.getId());
+        json->set("text", toBase64(renderer.getText())); // Base64, like in the command
+        auto position = renderer.getBoxPosition();
+        auto size = renderer.getBoxSize();
+        json->set("box_position", pair(std::get<0>(position), std::get<1>(position)));
+        json->set("box_size", pair(std::get<0>(size), std::get<1>(size)));
+        json->set("font", std::filesystem::path(renderer.getFontPath()).stem().string());
+        json->set("font_size", static_cast<double>(renderer.getFontSize()));
+        Color color = renderer.getColor();
+        Poco::JSON::Array::Ptr rgba = new Poco::JSON::Array;
+        rgba->add(static_cast<double>(color.r));
+        rgba->add(static_cast<double>(color.g));
+        rgba->add(static_cast<double>(color.b));
+        rgba->add(static_cast<double>(color.a));
+        json->set("font_color", rgba);
+        const char* alignment = "left";
+        if (renderer.getAlignment() == TextAlignment::Center) alignment = "center";
+        else if (renderer.getAlignment() == TextAlignment::Right) alignment = "right";
+        json->set("alignment", std::string(alignment));
+        json->set("line_spacing", static_cast<double>(renderer.getLineSpacing()));
+        json->set("word_wrap", renderer.getWordWrap());
+        json->set("z_index", renderer.getZIndex());
+        json->set("debug", renderer.getDebugLines());
+        return json;
+    }
+}
+
+Poco::JSON::Object::Ptr TextManager::describe(int id) {
+    std::lock_guard<std::mutex> lock(managerMutex);
+    auto it = textRenderers.find(id);
+    if (it == textRenderers.end()) return nullptr;
+    return describeRenderer(*it->second);
+}
+
+Poco::JSON::Array::Ptr TextManager::describeAll() {
+    std::lock_guard<std::mutex> lock(managerMutex);
+    std::vector<int> ids;
+    for (const auto& entry : textRenderers) ids.push_back(entry.first);
+    std::sort(ids.begin(), ids.end());
+    Poco::JSON::Array::Ptr all = new Poco::JSON::Array;
+    for (int id : ids) all->add(describeRenderer(*textRenderers[id]));
+    return all;
 }

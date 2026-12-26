@@ -12,8 +12,11 @@ Typical uses are a second screen or projector for church services, events, prese
 - Any number of **videos**, looped or played once, pausable, always shown in their original proportions (no stretching)
 - One shared **z-index** for text and video, so you decide what is drawn on top
 - **Monitor switching**: list the connected monitors and move the output to another one. Everything on screen keeps its relative place (see [Monitor](#monitor))
+- **Live updates for every client**: when anything changes (text, video, monitor, uploaded or deleted files, a monitor plugged in or out), all other connected clients get an event, so several people can work at the same time (see [Events](#events-live-updates))
+- A `state` command returns everything that is on screen, for clients that have just connected
+- **Ping/pong** to keep a quiet WebSocket connection open (see [Keeping the connection open](#keeping-the-connection-open))
 - Every command gets a **reply**: the id of a new item, or a list of what was wrong
-- **File upload over HTTP** for fonts and videos, with a progress bar, a free-disk check before any data is sent, and a check of the file content (see [Uploading files](#uploading-files))
+- **File upload and download over HTTP** for fonts and videos, with a progress bar, a free-disk check before any data is sent, and a check of the file content (see [Uploading files](#uploading-files))
 - User accounts (bcrypt password hashes) and JWT login. Registration can be switched off
 - Optional HTTPS
 - A help window with the server address and a QR code, shown on a second monitor when there is one
@@ -63,6 +66,7 @@ Settings are in `OpenTextProjector.properties`:
 | `jwt.secret` | | Secret that signs login tokens. **Change it and keep it private.** |
 | `jwt.expiration_hours` | | How long a login token is valid. Expired tokens are refused |
 | `auth.registration_enabled` | `true` | `false` turns off `POST /api/register` (it answers `403`). Existing accounts keep working |
+| `websocket.idle_timeout_seconds` | `90` | A WebSocket connection that sends nothing for this long is closed. `0` = never. Clients should send a [ping](#keeping-the-connection-open) well within this time |
 | `upload.min_free_mb` | `100` | Free disk space that must stay free after an upload (MB) |
 | `upload.max_font_mb` | `20` | Largest font file (MB) |
 | `upload.max_video_mb` | `2048` | Largest video file (MB) |
@@ -113,7 +117,7 @@ POST /api/login
 ws://<host>:<port>/api/ws?token=<jwt>
 ```
 
-An invalid or expired token gets `401`. The token is checked when connecting, so an open connection keeps working after the token expires. Send one JSON object per message (text frame).
+An invalid or expired token gets `401`. The token is checked when connecting, so an open connection keeps working after the token expires. Send one JSON object per message (text frame). Send a [ping](#keeping-the-connection-open) every 20 seconds or so, or the connection is closed after `websocket.idle_timeout_seconds` of silence.
 
 Example in JavaScript:
 
@@ -128,9 +132,38 @@ ws.onopen = () => ws.send(JSON.stringify({
 
 (`btoa` only handles Latin-1. For other characters, encode the text as UTF-8 first.)
 
+### Keeping the connection open
+
+A connection that sends nothing is closed after `websocket.idle_timeout_seconds` (default 90). Proxies and browsers may also cut quiet connections earlier. To keep a connection open, the client sends a ping now and then, and the server answers with a pong. The server does not keep track of anything per client: it only answers. **Timing is the client's job:** send a ping every 20 seconds (any value well below the timeout works), and if no message of any kind comes back for, say, 2 or 3 intervals, treat the connection as dead and reconnect.
+
+Browsers cannot send WebSocket ping frames from JavaScript, so the ping is a normal message:
+
+```json
+{ "ping": true, "request_id": "p1" }
+```
+
+```json
+{ "pong": true, "request_id": "p1", "server_time": 1767000000000 }
+```
+
+- `request_id` is optional and is copied back. `server_time` is the server clock in milliseconds since 1970, which also lets you measure the round trip.
+- Pings are answered immediately, even while the server is busy with other commands.
+- Real ping frames (from non-browser clients) are answered with a pong frame too.
+- Any message counts as activity, so a client that sends commands regularly does not need pings.
+
+```js
+let lastSeen = Date.now();
+ws.onmessage = (e) => { lastSeen = Date.now(); /* ...handle e.data... */ };
+setInterval(() => {
+  if (ws.readyState !== WebSocket.OPEN) return;
+  if (Date.now() - lastSeen > 60000) { ws.close(); return; }   // dead: reconnect from onclose
+  ws.send(JSON.stringify({ ping: true }));
+}, 20000);
+```
+
 ## Commands
 
-A command is a JSON object. It can contain a `"monitor"`, a `"text"` and/or a `"video"` object, and an optional `"request_id"`. They are handled in that order: monitor, then text, then video.
+A command is a JSON object. It can contain a `"monitor"`, a `"text"` and/or a `"video"` object, and an optional `"request_id"`. (`{"state": true}` and `{"ping": true}` are described below.) They are handled in that order: monitor, then text, then video.
 
 ```json
 { "request_id": "1", "monitor": { ... }, "text": { ... }, "video": { ... } }
@@ -156,6 +189,7 @@ Every command gets exactly one reply on the same WebSocket:
 | `ok` | `true` if everything was applied, `false` if anything was wrong |
 | `monitor` | The monitor that is now active, after a switch (see [Monitor](#monitor)) |
 | `monitors` | The list of all monitors, when you asked for it with `"list": true` |
+| `state` | Everything on screen, when you sent `{"state": true}` (see [State](#state)) |
 | `text` / `video` | `{"id": <id>, "created": true}` for a new item (**this is how you get the id**), `{"id": <id>, "created": false}` for a change, `{"id": <id>, "removed": true}` after a removal |
 | `errors` | A list of readable messages, only present when `ok` is `false` |
 
@@ -286,9 +320,62 @@ An id that does not exist is rejected and nothing changes (`ok: false` with an e
 - **All coordinates you send are always in pixels of the currently active monitor.** After a switch, use the resolution of the new monitor (from the reply). In a command that contains both a `monitor` and a `text` or `video` object, the new items already use the new monitor's coordinates.
 - If the active monitor is **unplugged**, the output falls back to the primary monitor and the items are rescaled in the same way.
 
+### State
+
+Returns everything that is on screen right now. Use it when a client has just connected, and after that keep the UI up to date with the [events](#events-live-updates).
+
+```json
+{ "request_id": "1", "state": true }
+```
+
+```json
+{
+  "request_id": "1", "ok": true,
+  "state": {
+    "monitor":  { "id": 0, "name": "DELL U2720Q", "width": 3840, "height": 2160, "refresh_rate": 60, "x": 0, "y": 0, "active": true },
+    "monitors": [ { "id": 0, "name": "DELL U2720Q", "width": 3840, "height": 2160, "refresh_rate": 60, "x": 0, "y": 0, "active": true } ],
+    "texts": [ { "id": 1, "text": "SGVsbG8=", "box_position": [100, 100], "box_size": [800, 200], "font": "Raleway", "font_size": 64,
+                 "font_color": [1, 1, 1, 1], "alignment": "center", "line_spacing": 1.2, "word_wrap": true, "z_index": 0, "debug": false } ],
+    "videos": [ { "id": 2, "file": "intro.mp4", "box_position": [0, 0], "box_size": [960, 540], "z_index": 0, "loop": true, "paused": false } ]
+  }
+}
+```
+
+Every item uses the same field names as the command that creates it, with all fields filled in. `text` is Base64 (UTF-8), as in the command. `font_size` is the wanted size, the text may be drawn smaller to fit its box.
+
 ### Z-index
 
 Text boxes and videos share one drawing order. Items with a lower `z_index` are drawn first and items with a higher one are drawn over them. Items with the same `z_index` are drawn in the order they were created. For example, a title with `z_index: 10` stays visible on top of a video with `z_index: 0`.
+
+## Events (live updates)
+
+Several people can use the server at the same time. Whenever something changes, **every other connected client** gets an event on its WebSocket, so its UI can update without asking. You do not have to subscribe, every connection receives them.
+
+Events have an `event` field (replies have `ok` instead), and `by`, the name of the user who did it. A client does **not** get an event for its own WebSocket commands, it already gets the reply. Changes made through HTTP (uploads, deletes) and by hardware are sent to everyone.
+
+| Event | Sent when | Fields |
+|---|---|---|
+| `text_updated` | A text box was created or changed | `created` (true for a new one), `text`: the whole text box, as in [State](#state) |
+| `text_removed` | A text box was deleted | `id` |
+| `video_updated` | A video was created or changed (including pause and loop) | `created`, `video`: the whole video |
+| `video_removed` | A video was deleted | `id` |
+| `monitor_changed` | A client switched the output monitor | `monitor`, `monitors`, `texts`, `videos`. The items moved with the screen, so the whole state is sent |
+| `monitors_changed` | A monitor was plugged in or unplugged (no `by`) | Same as `monitor_changed`. If the active monitor was unplugged, the output moved to another one and `monitor` shows it |
+| `file_uploaded` | A file was uploaded | `type` (`fonts`, `videos`), `name`, `size` |
+| `file_deleted` | A file was deleted | `type`, `name` |
+
+```json
+{ "event": "text_updated", "by": "alice", "created": false,
+  "text": { "id": 1, "box_position": [10, 20], "alignment": "right", "z_index": 9, "...": "..." } }
+```
+
+```json
+{ "event": "file_uploaded", "by": "alice", "type": "videos", "name": "intro.mp4", "size": 14733 }
+```
+
+The event always holds the values that are **really in effect** after the command, not what was requested. If a field was invalid, the event shows the old value.
+
+Events are sent best-effort. If a client was disconnected for a while, it should send `{"state": true}` after reconnecting and refresh the file lists (`GET /api/<type>`).
 
 ## Uploading files
 
@@ -300,6 +387,7 @@ All upload requests need the login token in a header: `Authorization: Bearer <to
 |---|---|
 | `GET /api/storage` | **Preflight.** Free disk space and, per type, the size limit, the allowed extensions and how many bytes can be uploaded right now |
 | `GET /api/<type>` | List the files of a type, for example `/api/videos` |
+| `GET /api/<type>/<file name>` | **Download** a file (see [Downloading](#downloading)) |
 | `PUT /api/<type>/<file name>` | Upload. The request body is the raw file |
 | `DELETE /api/<type>/<file name>` | Delete a file |
 
@@ -338,7 +426,9 @@ Letters, digits, space, `_` and `-`, then exactly one dot and an allowed extensi
 
 | Code | Meaning |
 |---|---|
+| `200` | OK (list, delete, download) |
 | `201` | Stored |
+| `206` | Part of a file (download with `Range`) |
 | `400` | Bad file name, extension not allowed, or empty file |
 | `401` | Missing, invalid or expired token |
 | `403` | Registration is disabled (`/api/register`), or the file is protected (delete) |
@@ -348,6 +438,7 @@ Letters, digits, space, `_` and `-`, then exactly one dot and an allowed extensi
 | `411` | `Content-Length` is missing (chunked uploads are not supported) |
 | `413` | The file is bigger than the limit of its type |
 | `415` | The content is not what the name says. The `error` field tells why |
+| `416` | The `Range` of a download is outside the file |
 | `507` | Not enough free disk space. `available_bytes` tells how much fits |
 
 Every error body is JSON: `{"error": "..."}`.
@@ -403,9 +494,33 @@ With `curl`:
 curl -X PUT -H "Authorization: Bearer $TOKEN" --data-binary @intro.mp4 http://localhost:8080/api/videos/intro.mp4
 ```
 
+### Downloading
+
+`GET /api/<type>/<file name>` sends the file. It needs the same `Authorization: Bearer <token>` header as everything else (the token is not accepted in the URL).
+
+- `Content-Type` is set from the extension (for example `video/mp4`, `font/ttf`), and `Content-Length` is always sent, so you can show a download progress bar.
+- **Resuming and seeking:** a single `Range` header is supported (`bytes=0-99`, `bytes=500-`, `bytes=-100`). The server answers `206` with `Content-Range`, or `416` if the range is outside the file. A multi-range or unreadable header is ignored and the whole file is sent.
+- `?download=1` adds `Content-Disposition: attachment`, so a browser saves the file instead of showing it.
+- Errors: `400` for a name that is not allowed, `401` without a valid token, `404` if there is no such file. Files that are still being uploaded are never visible.
+
+A browser cannot put a header on `<a href>` or `<video src>`. Fetch the file with the header instead and save it:
+
+```js
+async function download(token, type, name) {
+  const res = await fetch('/api/' + type + '/' + encodeURIComponent(name), { headers: { Authorization: 'Bearer ' + token } });
+  if (!res.ok) throw new Error((await res.json()).error);
+  const blob = await res.blob();
+  const link = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: name });
+  link.click();
+  URL.revokeObjectURL(link.href);
+}
+```
+
+For a progress bar, read `res.body.getReader()` and compare the bytes received with the `Content-Length` header. With `curl`: `curl -H "Authorization: Bearer $TOKEN" -o intro.mp4 http://localhost:8080/api/videos/intro.mp4` (add `-C -` to resume a broken download).
+
 ### Adding another type (images, GIFs, ...)
 
-Every type is one small object, an `UploadType` (`src/Upload/UploadType.h`), that holds its folder, size limit, allowed extensions, protected files and a validation function. The routes (`/api/<type>`), the size and disk checks, the temporary file handling, listing and deleting are shared and need no changes.
+Every type is one small object, an `UploadType` (`src/Upload/UploadType.h`), that holds its folder, size limit, allowed extensions, protected files, the download `Content-Type` per extension (`mimeTypes`) and a validation function. The routes (`/api/<type>`), the size and disk checks, the temporary file handling, listing, downloading, deleting and the events are shared and need no changes.
 
 1. Create `src/Upload/ImageUploadType.cpp` with a function `UploadType makeImageUploadType(uint64_t maxBytes)`. Copy `FontUploadType.cpp` as a template. The `validate` function gets the path of the finished temporary file and returns `ValidationResult::success("details")` or `ValidationResult::failure("why")`. Look inside the file there (check the signature bytes, then parse it).
 2. Declare it in `src/Upload/UploadTypes.h`.
@@ -424,9 +539,10 @@ Debug builds log to the console. Release builds log to `log.txt` (rotated at 5 M
 ## Security notes
 
 - **Registration is open by default.** Anyone who can reach the server can create an account and control the display. Create your accounts, then set `auth.registration_enabled = false`. Or run on a trusted network, or restrict access with a firewall or reverse proxy.
-- Every logged-in user can upload and delete fonts and videos. Uploads are limited by size, by free disk space (`upload.min_free_mb` always stays free) and by content checks, but they are still a way to fill the `resources` folder, so keep registration closed on untrusted networks.
+- Every logged-in user can upload, download and delete fonts and videos, and every connected client sees what the others do (see [Events](#events-live-updates)). Uploads are limited by size, by free disk space (`upload.min_free_mb` always stays free) and by content checks, but they are still a way to fill the `resources` folder, so keep registration closed on untrusted networks.
 - Uploaded files are checked by content, not by name. Font and video decoding still runs the FreeType and FFmpeg parsers on user data, so keep both libraries up to date.
 - Change `jwt.secret` before using the server on a network, and keep it out of version control.
+- Every WebSocket connection is cut after `websocket.idle_timeout_seconds` of silence, so abandoned connections do not pile up. Login tokens expire after `jwt.expiration_hours`; an already open WebSocket connection stays open as long as it is used.
 - Without HTTPS, passwords and login tokens travel unencrypted, and the token is part of the WebSocket URL. Use `server.use_https` or a TLS reverse proxy outside a trusted network.
 - Font and video commands only accept plain file names from `resources/fonts/` and `resources/videos/` (no folders, no `..`), and FFmpeg is limited to local files.
 

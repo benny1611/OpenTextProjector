@@ -6,6 +6,7 @@
 #include "Util/ThreadSafeQueue.h"
 #include "Models/Command.h"
 #include "Services/CommandProcessor.h"
+#include "Services/ClientHub.h"
 #include "Controllers/WebSocketController.h"
 #include "UI/AppWindow.h"
 #include "System/MonitorManager.h"
@@ -151,7 +152,11 @@ int main() {
     appConfig->jwtExpHours = config->getInt("jwt.expiration_hours");
     appConfig->registrationEnabled = config->getBool("auth.registration_enabled", true);
     logger.information(std::string("Registration is ") + (appConfig->registrationEnabled ? "enabled" : "disabled"));
+    appConfig->websocketIdleTimeoutSeconds = config->getInt("websocket.idle_timeout_seconds", 90);
     container->registerService(appConfig);
+
+    // Knows all connected WebSocket clients, so changes can be announced to every one of them
+    container->registerService(std::make_shared<ClientHub>());
 
     // Uploads (fonts, videos). To support another kind of file, add one more line here (see Upload/UploadType.h)
     const uint64_t megabyte = 1024ull * 1024ull;
@@ -278,6 +283,14 @@ int main() {
     renderingManager->setScreenSize(static_cast<float>(primary.width), static_cast<float>(primary.height));
     monitorManager->setActiveMonitorChangedCallback([renderingManager](const MonitorInfo& monitor) {
         renderingManager->setScreenSize(static_cast<float>(monitor.width), static_cast<float>(monitor.height));
+    });
+    // A monitor was plugged or unplugged: the command worker tells every client (it must not be done here,
+    // this runs on the main thread)
+    monitorManager->setMonitorsChangedCallback([commandQueue]() {
+        Command event;
+        event.senderId = "SYSTEM_EVENT";
+        event.event = "monitors_changed";
+        commandQueue->push(event);
     });
     
     int id = textManager->createTextBox(200, 200, 200, 200);

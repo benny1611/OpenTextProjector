@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,7 @@ struct UploadType {
     uint64_t maxBytes = 0;                   // largest accepted file
     std::vector<std::string> extensions;     // allowed file extensions: lowercase, without the dot
     std::vector<std::string> protectedFiles; // file names that cannot be deleted (the program needs them)
+    std::map<std::string, std::string> mimeTypes; // extension -> Content-Type used for downloads (optional)
 
     // Looks at the CONTENT of a completely received file and decides whether it really is what its
     // extension says. Called once per upload, before the file is made visible.

@@ -3,6 +3,8 @@
 #include "IRenderManager.h"
 #include "RenderContext.h"
 #include <Poco/Logger.h>
+#include <Poco/JSON/Array.h>
+#include <Poco/JSON/Object.h>
 #include <unordered_map>
 #include <vector>
 #include <mutex>
@@ -33,6 +35,11 @@ public:
     void setZIndex(int id, int zIndex);
     void setDebugMode(int id, bool showDebug);
     bool hasId(int id);
+
+    // The current state of one text box (or of all of them, sorted by id), in the same field names that the
+    // "text" command uses. Returns null if the id does not exist. Used for change events and the "state" command.
+    Poco::JSON::Object::Ptr describe(int id);
+    Poco::JSON::Array::Ptr describeAll();
 
     // IRenderManager: drawing is driven by the RenderingManager (there is no renderAll() here anymore)
     std::mutex& getMutex() override { return managerMutex; }

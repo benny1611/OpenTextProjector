@@ -154,6 +154,8 @@ UploadType makeVideoUploadType(uint64_t maxBytes) {
     type.directory = "resources/videos";
     type.maxBytes = maxBytes;
     type.extensions = { "mp4", "m4v", "mov", "mkv", "webm", "avi" };
+    type.mimeTypes = { { "mp4", "video/mp4" }, { "m4v", "video/x-m4v" }, { "mov", "video/quicktime" },
+                       { "mkv", "video/x-matroska" }, { "webm", "video/webm" }, { "avi", "video/x-msvideo" } };
     type.validate = validateVideo;
     return type;
 }

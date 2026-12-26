@@ -55,10 +55,20 @@ void CommandProcessor::processLoop() {
 }
 
 void CommandProcessor::applyCommand(const Command& cmd) {
+    if (!cmd.event.empty()) {
+        handleInternalEvent(cmd);
+        return;
+    }
+
     auto data = cmd.payload;
     if (!data) return;
 
     _errors.clear();
+    _changedTexts.clear();
+    _changedVideos.clear();
+    _removedTexts.clear();
+    _removedVideos.clear();
+    _monitorSwitched = false;
     _reply = new Poco::JSON::Object();
     copyRequestId(data);
 
@@ -89,11 +99,17 @@ void CommandProcessor::applyCommand(const Command& cmd) {
         handleVideo(data);
     }
 
+    if (data->has("state")) {
+        handled = true;
+        handleState(data);
+    }
+
     if (!handled) {
-        reportError("Unknown command: expected a \"monitor\", \"text\" and/or \"video\" object");
+        reportError("Unknown command: expected a \"monitor\", \"text\", \"video\" or \"state\" object");
     }
 
     finishCommand(cmd);
+    broadcastChanges(cmd); // after the reply, so the sender sees its own answer first
 }
 
 // Logs the error and remembers it so it can be sent back to the client in the reply
@@ -180,6 +196,7 @@ void CommandProcessor::handleText(Poco::JSON::Object::Ptr data) {
         std::optional<int> removeId = tryToGet<int>(textObject, "id");
         if (removeId.has_value() && _textManager->hasId(removeId.value())) {
             _textManager->removeTextBox(removeId.value());
+            _removedTexts.push_back(removeId.value());
             Poco::JSON::Object::Ptr info = new Poco::JSON::Object;
             info->set("id", removeId.value());
             info->set("removed", true);
@@ -197,6 +214,7 @@ void CommandProcessor::handleText(Poco::JSON::Object::Ptr data) {
     }
     int id = idOptional.value();
     bool created = !textObject->has("id");
+    noteChanged(_changedTexts, id, created);
 
     Poco::JSON::Object::Ptr textInfo = new Poco::JSON::Object;
     textInfo->set("id", id);
@@ -383,12 +401,14 @@ void CommandProcessor::handleMonitor(Poco::JSON::Object::Ptr data) {
         std::optional<int> idOptional = tryToGet<int>(monitorObject, "id");
         if (!idOptional.has_value()) {
             reportError("monitor id must be an integer");
-        } else if (!_monitorManager->setActiveMonitorById(idOptional.value())) {
+        } else if (const int previousMonitorId = _monitorManager->getActiveMonitor().id;
+                   !_monitorManager->setActiveMonitorById(idOptional.value())) {
             reportError("No monitor with id " + std::to_string(idOptional.value()) +
                         ". Send {\"monitor\": {\"list\": true}} to get the available monitors");
         } else {
             // The items were already rescaled for the new screen by the MonitorManager callback.
             // The output window itself is moved by the main loop within a frame.
+            if (_monitorManager->getActiveMonitor().id != previousMonitorId) _monitorSwitched = true;
             _reply->set("monitor", monitorToJson(_monitorManager->getActiveMonitor(), true));
         }
     }
@@ -405,6 +425,113 @@ void CommandProcessor::handleMonitor(Poco::JSON::Object::Ptr data) {
             }
             _reply->set("monitors", monitors);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// State and change events
+// ---------------------------------------------------------------------------------------------
+
+// Everything a client needs to draw its UI: the active monitor, all monitors, all text boxes and all videos
+Poco::JSON::Object::Ptr CommandProcessor::buildState() {
+    Poco::JSON::Object::Ptr state = new Poco::JSON::Object;
+    MonitorInfo active = _monitorManager->getActiveMonitor();
+    Poco::JSON::Array::Ptr monitors = new Poco::JSON::Array;
+    for (const auto& monitor : _monitorManager->getMonitors()) {
+        monitors->add(monitorToJson(monitor, monitor.id == active.id));
+    }
+    state->set("monitor", monitorToJson(active, true));
+    state->set("monitors", monitors);
+    state->set("texts", _textManager->describeAll());
+    state->set("videos", _videoManager->describeAll());
+    return state;
+}
+
+// {"state": true}: a client that has just connected asks for everything that is on screen right now
+void CommandProcessor::handleState(Poco::JSON::Object::Ptr data) {
+    std::optional<bool> wanted = tryToGet<bool>(data, "state");
+    if (!wanted.has_value()) {
+        reportError("state must be true");
+    } else if (wanted.value()) {
+        _reply->set("state", buildState());
+    }
+}
+
+void CommandProcessor::noteChanged(std::vector<ChangedItem>& list, int id, bool created) {
+    for (auto& item : list) {
+        if (item.id == id) {
+            item.created = item.created || created;
+            return;
+        }
+    }
+    list.push_back({ id, created });
+}
+
+void CommandProcessor::broadcast(Poco::JSON::Object::Ptr event, int exceptConnectionId) {
+    if (!_hub) {
+        try {
+            _hub = _diContainer->resolve<ClientHub>();
+        } catch (const std::exception&) {
+            return; // no hub registered: nobody to tell
+        }
+    }
+    try {
+        _hub->broadcast(*event, exceptConnectionId);
+    } catch (const std::exception& e) {
+        _logger.warning(std::string("Could not send an event: ") + e.what());
+    }
+}
+
+// Tells the other clients what the command that was just applied has changed. The sender is skipped, it has the reply.
+void CommandProcessor::broadcastChanges(const Command& cmd) {
+    if (_monitorSwitched) {
+        // The items were rescaled for the new screen, so send everything
+        Poco::JSON::Object::Ptr event = ClientHub::makeEvent("monitor_changed", cmd.senderId);
+        Poco::JSON::Object::Ptr state = buildState();
+        for (const char* key : { "monitor", "monitors", "texts", "videos" }) event->set(key, state->get(key));
+        broadcast(event, cmd.connectionId);
+        return;
+    }
+
+    for (int id : _removedTexts) {
+        Poco::JSON::Object::Ptr event = ClientHub::makeEvent("text_removed", cmd.senderId);
+        event->set("id", id);
+        broadcast(event, cmd.connectionId);
+    }
+    for (const auto& item : _changedTexts) {
+        Poco::JSON::Object::Ptr description = _textManager->describe(item.id);
+        if (!description) continue;
+        Poco::JSON::Object::Ptr event = ClientHub::makeEvent("text_updated", cmd.senderId);
+        event->set("created", item.created);
+        event->set("text", description);
+        broadcast(event, cmd.connectionId);
+    }
+    for (int id : _removedVideos) {
+        Poco::JSON::Object::Ptr event = ClientHub::makeEvent("video_removed", cmd.senderId);
+        event->set("id", id);
+        broadcast(event, cmd.connectionId);
+    }
+    for (const auto& item : _changedVideos) {
+        Poco::JSON::Object::Ptr description = _videoManager->describe(item.id);
+        if (!description) continue;
+        Poco::JSON::Object::Ptr event = ClientHub::makeEvent("video_updated", cmd.senderId);
+        event->set("created", item.created);
+        event->set("video", description);
+        broadcast(event, cmd.connectionId);
+    }
+}
+
+// Commands made by the program itself
+void CommandProcessor::handleInternalEvent(const Command& cmd) {
+    _errors.clear();
+    if (!allManagersPresent()) return;
+
+    if (cmd.event == "monitors_changed") {
+        // A monitor was plugged or unplugged. If it was the active one, the items were already rescaled.
+        Poco::JSON::Object::Ptr event = ClientHub::makeEvent("monitors_changed");
+        Poco::JSON::Object::Ptr state = buildState();
+        for (const char* key : { "monitor", "monitors", "texts", "videos" }) event->set(key, state->get(key));
+        broadcast(event, 0);
     }
 }
 
@@ -429,6 +556,7 @@ void CommandProcessor::handleVideo(Poco::JSON::Object::Ptr data) {
         std::optional<int> removeId = tryToGet<int>(videoObject, "id");
         if (removeId.has_value() && _videoManager->hasId(removeId.value())) {
             _videoManager->removeVideo(removeId.value());
+            _removedVideos.push_back(removeId.value());
             Poco::JSON::Object::Ptr info = new Poco::JSON::Object;
             info->set("id", removeId.value());
             info->set("removed", true);
@@ -446,6 +574,7 @@ void CommandProcessor::handleVideo(Poco::JSON::Object::Ptr data) {
     }
     int id = idOptional.value();
     bool created = !videoObject->has("id");
+    noteChanged(_changedVideos, id, created);
 
     Poco::JSON::Object::Ptr videoInfo = new Poco::JSON::Object;
     videoInfo->set("id", id);

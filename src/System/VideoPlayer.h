@@ -43,6 +43,7 @@ public:
     bool getLoop() const { return loop; }
     void setPaused(bool value);
     bool isPaused() const { return paused; }
+    const std::string& getFilePath() const { return filePath; }
 
 private:
     void decodeLoop();

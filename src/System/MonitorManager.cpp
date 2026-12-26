@@ -91,7 +91,19 @@ void MonitorManager::onMonitorEvent(GLFWmonitor* /*monitor*/, int event) {
         // A monitor was plugged or unplugged. Rebuild the list.
         // NOTE: This callback is fired ON THE MAIN THREAD during glfwPollEvents().
         refreshMonitors();
+
+        std::function<void()> callback;
+        {
+            std::shared_lock lock(mtx);
+            callback = monitorsChangedCallback;
+        }
+        if (callback) callback(); // lock released: the callback may use this manager
     }
+}
+
+void MonitorManager::setMonitorsChangedCallback(std::function<void()> callback) {
+    std::unique_lock lock(mtx);
+    monitorsChangedCallback = std::move(callback);
 }
 
 std::vector<MonitorInfo> MonitorManager::getMonitors() const {

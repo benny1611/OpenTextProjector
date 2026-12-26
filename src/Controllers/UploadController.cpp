@@ -107,8 +107,9 @@ Poco::JSON::Array::Ptr toJsonArray(const std::vector<std::string>& items) {
 // ---------------------------------------------------------------------------------------------
 
 UploadController::UploadController(std::shared_ptr<AuthService> authService, std::shared_ptr<UploadRegistry> registry,
-                                   const UploadType& type, std::string fileName)
-    : _authService(std::move(authService)), _registry(std::move(registry)), _type(type), _fileName(std::move(fileName)) {}
+                                   const UploadType& type, std::string fileName, std::shared_ptr<ClientHub> hub)
+    : _authService(std::move(authService)), _registry(std::move(registry)), _hub(std::move(hub)),
+      _type(type), _fileName(std::move(fileName)) {}
 
 void UploadController::handleRequest(Poco::Net::HTTPServerRequest& request, Poco::Net::HTTPServerResponse& response) {
     const std::string& method = request.getMethod();
@@ -125,12 +126,14 @@ void UploadController::handleRequest(Poco::Net::HTTPServerRequest& request, Poco
     try {
         if (_fileName.empty() && method == "GET") {
             handleList(response);
+        } else if (!_fileName.empty() && method == "GET") {
+            handleDownload(request, response);
         } else if (!_fileName.empty() && method == "PUT") {
             handleUpload(request, response, user);
         } else if (!_fileName.empty() && method == "DELETE") {
             handleDelete(response, user);
         } else {
-            response.set("Allow", _fileName.empty() ? "GET" : "PUT, DELETE");
+            response.set("Allow", _fileName.empty() ? "GET" : "GET, PUT, DELETE");
             http::sendError(response, HTTPResponse::HTTP_METHOD_NOT_ALLOWED, "Method not allowed here", true);
         }
     }
@@ -287,6 +290,7 @@ void UploadController::handleUpload(Poco::Net::HTTPServerRequest& request, Poco:
     body.set("size", length);
     body.set("details", check.message);
     http::sendJson(response, HTTPResponse::HTTP_CREATED, body);
+    notify("file_uploaded", user, storedName, length);
 }
 
 void UploadController::handleDelete(Poco::Net::HTTPServerResponse& response, const std::string& user) {
@@ -318,6 +322,106 @@ void UploadController::handleDelete(Poco::Net::HTTPServerResponse& response, con
     Poco::JSON::Object body;
     body.set("deleted", storedName);
     http::sendJson(response, HTTPResponse::HTTP_OK, body);
+    notify("file_deleted", user, storedName, 0);
+}
+
+// Every connected client hears about it (the uploader or deleter too: its other open pages need it as well)
+void UploadController::notify(const std::string& eventName, const std::string& user, const std::string& fileName, uint64_t size) {
+    if (!_hub) return;
+    Poco::JSON::Object::Ptr event = ClientHub::makeEvent(eventName, user);
+    event->set("type", _type.name);
+    event->set("name", fileName);
+    if (eventName == "file_uploaded") event->set("size", size);
+    _hub->broadcast(*event);
+}
+
+// GET /api/<type>/<file>: sends the file. A single "Range: bytes=..." is supported, so big videos can be resumed.
+void UploadController::handleDownload(Poco::Net::HTTPServerRequest& request, Poco::Net::HTTPServerResponse& response) {
+    std::string storedName, error;
+    if (!checkFileName(_fileName, _type, storedName, error)) {
+        http::sendError(response, HTTPResponse::HTTP_BAD_REQUEST, error);
+        return;
+    }
+    const std::filesystem::path path = _type.directory / storedName;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) {
+        http::sendError(response, HTTPResponse::HTTP_NOT_FOUND, "No such file");
+        return;
+    }
+    const uint64_t size = static_cast<uint64_t>(std::filesystem::file_size(path, ec));
+    std::ifstream in(path, std::ios::binary);
+    if (ec || !in) {
+        http::sendError(response, HTTPResponse::HTTP_INTERNAL_SERVER_ERROR, "The file could not be read");
+        return;
+    }
+
+    // Which part? Default: everything. A Range header we do not understand is ignored (allowed by HTTP).
+    uint64_t first = 0, last = size > 0 ? size - 1 : 0;
+    bool partial = false;
+    const std::string range = request.get("Range", "");
+    if (size > 0 && range.compare(0, 6, "bytes=") == 0 && range.find(',') == std::string::npos) {
+        const std::string spec = range.substr(6);
+        const size_t dash = spec.find('-');
+        auto number = [](const std::string& text, uint64_t& value) {
+            if (text.empty() || text.size() > 18 || !std::all_of(text.begin(), text.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) return false;
+            value = std::stoull(text);
+            return true;
+        };
+        uint64_t a = 0, b = 0;
+        bool understood = false, satisfiable = true;
+        if (dash != std::string::npos) {
+            const std::string from = spec.substr(0, dash), to = spec.substr(dash + 1);
+            if (from.empty() && number(to, b)) {                 // "-500": the last 500 bytes
+                understood = true;
+                if (b == 0) satisfiable = false;
+                else { a = b >= size ? 0 : size - b; b = size - 1; }
+            } else if (number(from, a) && to.empty()) {          // "500-": from byte 500 to the end
+                understood = true;
+                b = size - 1;
+                satisfiable = a < size;
+            } else if (number(from, a) && number(to, b) && a <= b) { // "500-999"
+                understood = true;
+                satisfiable = a < size;
+                if (b >= size) b = size - 1;
+            }
+        }
+        if (understood && !satisfiable) {
+            response.set("Content-Range", "bytes */" + std::to_string(size));
+            http::sendError(response, HTTPResponse::HTTP_REQUESTED_RANGE_NOT_SATISFIABLE, "The requested range is outside the file");
+            return;
+        }
+        if (understood) { first = a; last = b; partial = true; }
+    }
+
+    const std::string extension = extensionOf(storedName);
+    auto mime = _type.mimeTypes.find(extension);
+    response.setContentType(mime != _type.mimeTypes.end() ? mime->second : "application/octet-stream");
+    response.set("Accept-Ranges", "bytes");
+    response.set("X-Content-Type-Options", "nosniff");
+    response.set("Cache-Control", "private, no-cache");
+    if (Poco::URI(request.getURI()).getQuery().find("download=1") != std::string::npos) {
+        response.set("Content-Disposition", "attachment; filename=\"" + storedName + "\""); // the name has only safe characters
+    }
+    const uint64_t length = size == 0 ? 0 : last - first + 1;
+    if (partial) {
+        response.setStatus(HTTPResponse::HTTP_PARTIAL_CONTENT);
+        response.set("Content-Range", "bytes " + std::to_string(first) + "-" + std::to_string(last) + "/" + std::to_string(size));
+    } else {
+        response.setStatus(HTTPResponse::HTTP_OK);
+    }
+    response.setContentLength64(static_cast<std::streamsize>(length));
+
+    std::ostream& out = response.send();
+    in.seekg(static_cast<std::streamoff>(first));
+    std::vector<char> buffer(64 * 1024);
+    uint64_t remaining = length;
+    while (remaining > 0 && out) {   // `out` fails when the client has gone away
+        in.read(buffer.data(), static_cast<std::streamsize>(std::min<uint64_t>(buffer.size(), remaining)));
+        const std::streamsize count = in.gcount();
+        if (count <= 0) break;
+        out.write(buffer.data(), count);
+        remaining -= static_cast<uint64_t>(count);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

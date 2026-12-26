@@ -9,4 +9,8 @@ struct AppConfig {
 
     // false: POST /api/register is refused (accounts can only exist already)
     bool registrationEnabled = true;
+
+    // A WebSocket connection that sends nothing for this long is closed (seconds, 0 = never).
+    // Clients keep it open by sending {"ping": true} regularly, see the README.
+    int websocketIdleTimeoutSeconds = 90;
 };
